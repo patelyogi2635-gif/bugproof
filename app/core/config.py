@@ -1,0 +1,69 @@
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import Depends, Request
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="BUGPROOF_",
+        env_ignore_empty=True,
+        extra="ignore",
+    )
+
+    app_name: str = "BugProof"
+    app_version: str = "0.1.0"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    request_id_max_length: int = Field(default=128, ge=16, le=256)
+    github_token: SecretStr | None = None
+    github_api_url: str = "https://api.github.com"
+    http_timeout_s: float = Field(default=15.0, gt=0)
+    http_max_retries: int = Field(default=3, ge=0, le=10)
+    max_repo_size_mb: int = Field(default=50, gt=0)
+    max_files: int = Field(default=3000, gt=0)
+    clone_timeout_s: float = Field(default=120.0, gt=0)
+    workspace_root: Path = Path("workspaces")
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def normalize_log_level(cls, value: Any) -> Any:
+        """Accept log levels in any letter case, for example "info".
+
+        Args:
+            value: Raw value from the environment or constructor.
+
+        Returns:
+            The value upper-cased when it is a string, otherwise unchanged.
+        """
+        return value.upper() if isinstance(value, str) else value
+
+    @field_validator("workspace_root")
+    @classmethod
+    def resolve_workspace_root(cls, value: Path) -> Path:
+        """Turn the workspace root into an absolute path once, at load time.
+
+        Args:
+            value: Configured workspace root.
+
+        Returns:
+            Absolute, resolved path.
+        """
+        return value.expanduser().resolve()
+
+
+def get_settings(request: Request) -> Settings:
+    """Return the settings created when the application was built.
+
+    Args:
+        request: Incoming request.
+
+    Returns:
+        Application settings.
+    """
+    return request.app.state.settings
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]

@@ -4,14 +4,15 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
 
 ## Current status
 - Done before Phase 0: repo fetch prototype in `app/` (model.py, controller.py, routers.py, main.py). Tested manually on Windows on 2026-12-05: `/repos/inspect` and `/repos/fetch` work against `pallets/itsdangerous` (pinned SHA 672971d66a2ef9f85151e53283113f33d642dabd).
-- Known gaps in the prototype, to fix in Phase 0/1: controller raises HTTPException (switch to AppError); logging is plain text without request_id; no automated tests yet; `/repos/fetch` clones inside the request (moves to the worker in Phase 3).
-- Next: Phase 0.
+- Phase 0 built on 2026-12-05: `app/core/` (config, errors, logging, middleware), `/health`, 38 tests, CI workflow, `.gitattributes`, `.python-version`. Local gate passed (uv sync --locked, ruff check, ruff format --check, pytest: 38 passed). CI not run yet because the GitHub remote does not exist; the phase is done when CI is green on the PR.
+- Known gaps left for Phase 1: the prototype controller still raises HTTPException (it already gets the standard error shape through the global handler, with code `http_error`); the prototype still has a few hardcoded numbers (httpx pool limits, backoff); `/repos/fetch` clones inside the request (moves to the worker in Phase 3).
+- Next: push Phase 0, get CI green, then Phase 1.
 
 ## Phase table
 
 | # | Phase | Build | Test gate (done when) | Status |
 |---|---|---|---|---|
-| 0 | Foundation | `app/core/` (config.py, errors.py with AppError + ErrorCode + handlers, logging.py with JSON logs and request_id middleware), `/health`, ruff, pytest, GitHub Actions CI | Every error response has the same shape; logs carry request_id; CI green | todo |
+| 0 | Foundation | `app/core/` (config.py, errors.py with AppError + ErrorCode + handlers, logging.py with JSON logs and request_id middleware), `/health`, ruff, pytest, GitHub Actions CI | Every error response has the same shape; logs carry request_id; CI green | local gate passed, waiting for CI |
 | 1 | Ingest | Move the prototype into `app/repos/`, switch to AppError and Settings from core | Unit tests with httpx MockTransport (URL parsing, 404, rate limit, retry on 503, size limits); one real clone test marked `network`; path-escape tests | todo |
 | 2 | Repo map | `app/repomap/`: tree-sitter outline per file (classes, functions, signatures), import graph, hotspot ranking | Fixture repo gives the exact expected map; malformed .py files do not crash it; runs in `asyncio.to_thread` | todo |
 | 3 | Runs + worker | `app/runs/`: Postgres tables (runs, findings, events), ARQ worker (`worker.py`), `POST /runs` returns run_id, SSE progress stream, docker-compose for postgres + redis | Status moves queued -> running -> done/failed; a killed worker leaves the run failed, not stuck; 10 concurrent runs stay isolated | todo |

@@ -5,22 +5,11 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.controller import clone_repo, inspect_repo
-from app.model import RepoFetchRequest, RepoInspection, RepoSnapshot, Settings
+from app.core.config import SettingsDep
+from app.model import RepoFetchRequest, RepoInspection, RepoSnapshot
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-
-def get_settings(request: Request) -> Settings:
-    """Return the settings created at startup.
-
-    Args:
-        request: Incoming request.
-
-    Returns:
-        Application settings.
-    """
-    return request.app.state.settings
 
 
 def get_github_client(request: Request) -> httpx.AsyncClient:
@@ -35,7 +24,6 @@ def get_github_client(request: Request) -> httpx.AsyncClient:
     return request.app.state.github_client
 
 
-SettingsDep = Annotated[Settings, Depends(get_settings)]
 GitHubClientDep = Annotated[httpx.AsyncClient, Depends(get_github_client)]
 
 

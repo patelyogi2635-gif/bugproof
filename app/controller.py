@@ -11,7 +11,8 @@ from pathlib import Path, PurePosixPath
 import httpx
 from fastapi import HTTPException, status
 
-from app.model import RepoInspection, RepoMetadata, RepoRef, RepoSnapshot, Settings, TreeStats
+from app.core.config import Settings
+from app.model import RepoInspection, RepoMetadata, RepoRef, RepoSnapshot, TreeStats
 
 logger = logging.getLogger(__name__)
 
