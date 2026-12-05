@@ -1,0 +1,49 @@
+# Architecture
+
+## Pipeline
+
+| Step | Name | Type | What it does |
+|---|---|---|---|
+| 1 | Ingest | code | Validate URL, GitHub API inspection, pin commit SHA, depth-1 fetch into a per-run workspace |
+| 2 | Map the repo | code | tree-sitter outline, import graph, dependency files, CI workflows, hotspots |
+| 3 | Setup and baseline | agent (bounded) | Install deps in the sandbox, run existing tests; agent may fix setup errors within a few attempts |
+| 4 | Static scan | code | ruff, mypy, bandit, Semgrep CE, pip-audit, gitleaks, normalized into Findings |
+| 5 | Bug hunter | agent | Reads hotspots and findings through tools, proposes bug hypotheses |
+| 6 | Verifier | agent | Writes a minimal failing pytest per hypothesis and runs it; fails as predicted = confirmed, otherwise dropped or marked unverified. Parallel via LangGraph Send, bounded |
+| 7 | Fixer | agent | Patches confirmed bugs, reruns the repro test and the full suite, max 3 tries, no regressions allowed |
+| 8 | Human approval | code | LangGraph interrupt(); run state saved in Postgres; resumes on approve or reject |
+| 9 | Publish | code | Branch `bugproof/<run-id>`, commit fixes + repro tests, push, open a draft PR with the report as the body |
+
+## Components
+- API: FastAPI. Validates input, creates runs, streams progress with SSE, serves reports.
+- Worker: ARQ (Redis) process that executes runs; never runs repo code itself.
+- Sandbox: one Docker container per run, non-root, CPU / memory / pids limits, network off after dependency install, hard timeout, destroyed afterwards.
+- Orchestration: LangGraph state graph with a Postgres checkpointer.
+- Agent tools (whitelist, all scoped to the repo folder): read_file, list_dir, search_code (ripgrep), run_tests, write_file. No general shell. Optionally exposed as an MCP server (FastMCP).
+- Storage: Postgres (runs, findings, events, checkpoints); Redis (queue).
+- Observability: structured logs with run_id; Langfuse for LLM traces and cost.
+
+## Security design
+- Repo content is data, never instructions. Prompts wrap file contents clearly as untrusted input.
+- The LLM never sees credentials. Publishing is plain code after approval.
+- Sandbox limits as above; the API and worker hosts never execute repo code.
+- Token and step budgets per run stop runaway agents.
+
+## Tech stack
+
+| Layer | Pick | Alternatives |
+|---|---|---|
+| Orchestration | LangGraph | PydanticAI, plain asyncio state machine |
+| LLM routing | LiteLLM | Direct SDKs |
+| Models | Groq free (gpt-oss-120b), OpenRouter `:free`, Gemini free tier | Other free tiers that do not train on data |
+| API | FastAPI + SSE | — |
+| Queue | ARQ (Redis) | Celery, Dramatiq, Postgres-based queue |
+| Database | PostgreSQL | MongoDB |
+| Sandbox | Docker SDK for Python | gVisor (runsc), Firecracker, self-hosted E2B |
+| Code understanding | tree-sitter + ripgrep | Qdrant embeddings later |
+| Static analysis | ruff, mypy, bandit, Semgrep CE, pip-audit, gitleaks | pyright, osv-scanner |
+| Testing | pytest, pytest-asyncio, pytest-timeout, coverage.py, Hypothesis, mutmut (evals) | — |
+| GitHub | httpx for the REST API now; githubkit or PyGithub for publishing | — |
+| Observability | Langfuse (self-hosted) | Arize Phoenix |
+| UI | React + Vite on Netlify | Streamlit |
+| Deploy | docker compose; API on a PaaS; worker on a free VM with Docker | Local run + recorded demo |
