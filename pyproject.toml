@@ -1,6 +1,6 @@
 [project]
 name = "bugproof"
-version = "0.2.0"
+version = "0.3.0"
 description = "Evidence-first agentic bug finder for GitHub Python repositories"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -10,6 +10,8 @@ dependencies = [
     "httpx>=0.27",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-python>=0.25,<0.26",
 ]
 
 [dependency-groups]
@@ -26,6 +28,7 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 30
 addopts = "--strict-markers"
 testpaths = ["tests"]
+norecursedirs = ["fixtures", ".*", "__pycache__"]
 pythonpath = ["."]
 markers = [
     "network: needs real network access",
@@ -35,6 +38,7 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+extend-exclude = ["tests/repomap/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RET"]

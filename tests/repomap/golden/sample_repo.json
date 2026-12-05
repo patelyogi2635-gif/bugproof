@@ -1,0 +1,425 @@
+{
+  "schema_version": 1,
+  "stats": {
+    "python_files": 9,
+    "parsed_files": 8,
+    "skipped_files": 1,
+    "files_with_syntax_errors": 1,
+    "test_files": 1,
+    "total_lines": 134,
+    "import_edges": 7
+  },
+  "hotspots": [
+    {
+      "path": "pkg/core.py",
+      "score": 0.775,
+      "fan_in": 1,
+      "complexity": 9,
+      "code_lines": 45,
+      "tested": false,
+      "reasons": [
+        "imported by 1",
+        "complexity 9",
+        "untested",
+        "45 lines"
+      ]
+    },
+    {
+      "path": "pkg/utils.py",
+      "score": 0.4578,
+      "fan_in": 4,
+      "complexity": 3,
+      "code_lines": 11,
+      "tested": true,
+      "reasons": [
+        "imported by 4",
+        "complexity 3",
+        "11 lines"
+      ]
+    },
+    {
+      "path": "pkg/formats/json_format.py",
+      "score": 0.3861,
+      "fan_in": 1,
+      "complexity": 2,
+      "code_lines": 10,
+      "tested": false,
+      "reasons": [
+        "imported by 1",
+        "complexity 2",
+        "untested",
+        "10 lines"
+      ]
+    },
+    {
+      "path": "pkg/broken.py",
+      "score": 0.2222,
+      "fan_in": 0,
+      "complexity": 0,
+      "code_lines": 10,
+      "tested": false,
+      "reasons": [
+        "untested",
+        "10 lines"
+      ]
+    },
+    {
+      "path": "pkg/cli.py",
+      "score": 0.22,
+      "fan_in": 0,
+      "complexity": 0,
+      "code_lines": 9,
+      "tested": false,
+      "reasons": [
+        "untested",
+        "9 lines"
+      ]
+    },
+    {
+      "path": "pkg/__init__.py",
+      "score": 0.2067,
+      "fan_in": 0,
+      "complexity": 0,
+      "code_lines": 3,
+      "tested": false,
+      "reasons": [
+        "untested",
+        "3 lines"
+      ]
+    },
+    {
+      "path": "pkg/formats/__init__.py",
+      "score": 0.2,
+      "fan_in": 0,
+      "complexity": 0,
+      "code_lines": 0,
+      "tested": false,
+      "reasons": [
+        "untested",
+        "0 lines"
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "pkg/__init__.py",
+      "lines": 4,
+      "code_lines": 3,
+      "complexity": 0,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [],
+      "imports": [
+        "pkg/utils.py"
+      ],
+      "external_imports": []
+    },
+    {
+      "path": "pkg/broken.py",
+      "lines": 18,
+      "code_lines": 10,
+      "complexity": 0,
+      "is_test": false,
+      "has_syntax_errors": true,
+      "symbols": [
+        {
+          "kind": "function",
+          "name": "before",
+          "signature": "def before(text)",
+          "line": 4,
+          "end_line": 5,
+          "complexity": 1,
+          "children": []
+        },
+        {
+          "kind": "function",
+          "name": "broken",
+          "signature": "def broken()",
+          "line": 8,
+          "end_line": 9,
+          "complexity": 1,
+          "children": []
+        },
+        {
+          "kind": "class",
+          "name": "StillParsed",
+          "signature": "class StillParsed",
+          "line": 12,
+          "end_line": 14,
+          "complexity": 1,
+          "children": [
+            {
+              "kind": "method",
+              "name": "method",
+              "signature": "def method(self) -> None",
+              "line": 13,
+              "end_line": 14,
+              "complexity": 1,
+              "children": []
+            }
+          ]
+        },
+        {
+          "kind": "function",
+          "name": "after",
+          "signature": "def after(value: int) -> int",
+          "line": 17,
+          "end_line": 18,
+          "complexity": 1,
+          "children": []
+        }
+      ],
+      "imports": [
+        "pkg/utils.py"
+      ],
+      "external_imports": []
+    },
+    {
+      "path": "pkg/cli.py",
+      "lines": 12,
+      "code_lines": 9,
+      "complexity": 0,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [
+        {
+          "kind": "function",
+          "name": "main",
+          "signature": "def main(value: str, secret: str = \"this default is deliberately very long so that the rendered signature has to be truncated by the repo map before it reaches a prompt, which keeps hostile default...",
+          "line": 8,
+          "end_line": 12,
+          "complexity": 1,
+          "children": []
+        }
+      ],
+      "imports": [
+        "pkg/core.py"
+      ],
+      "external_imports": [
+        "click"
+      ]
+    },
+    {
+      "path": "pkg/core.py",
+      "lines": 58,
+      "code_lines": 45,
+      "complexity": 9,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [
+        {
+          "kind": "class",
+          "name": "BadSignature",
+          "signature": "class BadSignature(Exception)",
+          "line": 11,
+          "end_line": 12,
+          "complexity": 1,
+          "children": []
+        },
+        {
+          "kind": "class",
+          "name": "Signer",
+          "signature": "class Signer",
+          "line": 15,
+          "end_line": 54,
+          "complexity": 9,
+          "children": [
+            {
+              "kind": "method",
+              "name": "__init__",
+              "signature": "def __init__(self, secret_key: str | bytes, salt: str = \"pkg.Signer\", sep: str = \".\") -> None",
+              "line": 18,
+              "end_line": 21,
+              "complexity": 1,
+              "children": []
+            },
+            {
+              "kind": "method",
+              "name": "get_signature",
+              "signature": "def get_signature(self, value: bytes) -> bytes",
+              "line": 23,
+              "end_line": 25,
+              "complexity": 1,
+              "children": []
+            },
+            {
+              "kind": "method",
+              "name": "sign",
+              "signature": "def sign(self, value: str | bytes) -> bytes",
+              "line": 27,
+              "end_line": 29,
+              "complexity": 1,
+              "children": []
+            },
+            {
+              "kind": "method",
+              "name": "unsign",
+              "signature": "def unsign(self, signed: str | bytes) -> bytes",
+              "line": 31,
+              "end_line": 42,
+              "complexity": 4,
+              "children": []
+            },
+            {
+              "kind": "method",
+              "name": "fetch_key",
+              "signature": "async def fetch_key(self, url: str, *, timeout: float = 5.0) -> bytes",
+              "line": 44,
+              "end_line": 54,
+              "complexity": 6,
+              "children": []
+            }
+          ]
+        },
+        {
+          "kind": "function",
+          "name": "dump_signed",
+          "signature": "def dump_signed(signer: Signer, payload: dict) -> bytes",
+          "line": 57,
+          "end_line": 58,
+          "complexity": 2,
+          "children": []
+        }
+      ],
+      "imports": [
+        "pkg/formats/json_format.py",
+        "pkg/utils.py"
+      ],
+      "external_imports": [
+        "hashlib",
+        "hmac",
+        "requests"
+      ]
+    },
+    {
+      "path": "pkg/formats/__init__.py",
+      "lines": 0,
+      "code_lines": 0,
+      "complexity": 0,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [],
+      "imports": [],
+      "external_imports": []
+    },
+    {
+      "path": "pkg/formats/json_format.py",
+      "lines": 15,
+      "code_lines": 10,
+      "complexity": 2,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [
+        {
+          "kind": "function",
+          "name": "dumps",
+          "signature": "def dumps(payload: dict) -> str",
+          "line": 9,
+          "end_line": 11,
+          "complexity": 2,
+          "children": []
+        },
+        {
+          "kind": "function",
+          "name": "loads",
+          "signature": "def loads(data: str | bytes) -> dict",
+          "line": 14,
+          "end_line": 15,
+          "complexity": 1,
+          "children": []
+        }
+      ],
+      "imports": [
+        "pkg/utils.py"
+      ],
+      "external_imports": [
+        "json",
+        "orjson"
+      ]
+    },
+    {
+      "path": "pkg/utils.py",
+      "lines": 18,
+      "code_lines": 11,
+      "complexity": 3,
+      "is_test": false,
+      "has_syntax_errors": false,
+      "symbols": [
+        {
+          "kind": "function",
+          "name": "slugify",
+          "signature": "def slugify(text: str, separator: str = \"-\") -> str",
+          "line": 6,
+          "end_line": 8,
+          "complexity": 1,
+          "children": []
+        },
+        {
+          "kind": "function",
+          "name": "want_bytes",
+          "signature": "def want_bytes(value: str | bytes, encoding: str = \"utf-8\") -> bytes",
+          "line": 11,
+          "end_line": 14,
+          "complexity": 2,
+          "children": []
+        },
+        {
+          "kind": "function",
+          "name": "chunks",
+          "signature": "def chunks(items: list[int], size: int) -> list[list[int]]",
+          "line": 17,
+          "end_line": 18,
+          "complexity": 3,
+          "children": []
+        }
+      ],
+      "imports": [],
+      "external_imports": [
+        "re"
+      ]
+    },
+    {
+      "path": "tests/test_utils.py",
+      "lines": 9,
+      "code_lines": 5,
+      "complexity": 0,
+      "is_test": true,
+      "has_syntax_errors": false,
+      "symbols": [
+        {
+          "kind": "function",
+          "name": "test_slugify",
+          "signature": "def test_slugify()",
+          "line": 4,
+          "end_line": 5,
+          "complexity": 1,
+          "children": []
+        },
+        {
+          "kind": "function",
+          "name": "test_chunks",
+          "signature": "def test_chunks()",
+          "line": 8,
+          "end_line": 9,
+          "complexity": 1,
+          "children": []
+        }
+      ],
+      "imports": [
+        "pkg/utils.py"
+      ],
+      "external_imports": []
+    }
+  ],
+  "skipped": [
+    {
+      "path": "pkg/messages_pb2.py",
+      "reason": "generated"
+    }
+  ],
+  "external_dependencies": [
+    "click",
+    "orjson",
+    "requests"
+  ]
+}

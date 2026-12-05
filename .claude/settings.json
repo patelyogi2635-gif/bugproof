@@ -6,7 +6,19 @@
       "Bash(git log *)",
       "PowerShell(git status *)",
       "PowerShell(git diff *)",
-      "PowerShell(git log *)"
+      "PowerShell(git log *)",
+      "Bash(uv run *)",
+      "Bash(uv sync --locked)",
+      "PowerShell(uv run *)",
+      "PowerShell(uv sync --locked)"
+    ],
+    "ask": [
+      "Bash(uv add *)",
+      "Bash(uv remove *)",
+      "Bash(uv lock *)",
+      "PowerShell(uv add *)",
+      "PowerShell(uv remove *)",
+      "PowerShell(uv lock *)"
     ],
     "deny": [
       "Bash(git add *)",
@@ -20,6 +32,14 @@
       "Bash(git merge *)",
       "Bash(git reset *)",
       "Bash(git rebase *)",
+      "Bash(git restore *)",
+      "Bash(git clean *)",
+      "Bash(git stash *)",
+      "Bash(git branch -D *)",
+      "Bash(git branch -d *)",
+      "Bash(git cherry-pick *)",
+      "Bash(git revert *)",
+      "Bash(git config *)",
       "PowerShell(git add *)",
       "PowerShell(git commit *)",
       "PowerShell(git push *)",
@@ -30,7 +50,15 @@
       "PowerShell(git switch *)",
       "PowerShell(git merge *)",
       "PowerShell(git reset *)",
-      "PowerShell(git rebase *)"
+      "PowerShell(git rebase *)",
+      "PowerShell(git restore *)",
+      "PowerShell(git clean *)",
+      "PowerShell(git stash *)",
+      "PowerShell(git branch -D *)",
+      "PowerShell(git branch -d *)",
+      "PowerShell(git cherry-pick *)",
+      "PowerShell(git revert *)",
+      "PowerShell(git config *)"
     ]
   }
 }

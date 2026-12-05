@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.2.0"
+    app_version: str = "0.3.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -34,6 +34,36 @@ class Settings(BaseSettings):
     server_busy_retry_after_s: int = Field(default=10, ge=1)
     git_stderr_max_chars: int = Field(default=500, gt=0)
     workspace_root: Path = Path("workspaces")
+    repomap_max_file_bytes: int = Field(default=256 * 1024, gt=0)
+    repomap_max_files: int = Field(default=3000, gt=0)
+    repomap_skip_dirs: tuple[str, ...] = (
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        "node_modules",
+        "build",
+        "dist",
+        "site-packages",
+        ".tox",
+        ".nox",
+        ".eggs",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "migrations",
+        "vendor",
+        "_vendor",
+        "third_party",
+    )
+    repomap_token_budget: int = Field(default=2048, ge=0)
+    repomap_chars_per_token: float = Field(default=3.0, gt=0)
+    repomap_max_signature_chars: int = Field(default=200, ge=20)
+    repomap_max_hotspots: int = Field(default=20, ge=0)
+    repomap_weight_complexity: float = Field(default=0.4, ge=0)
+    repomap_weight_fan_in: float = Field(default=0.3, ge=0)
+    repomap_weight_untested: float = Field(default=0.2, ge=0)
+    repomap_weight_size: float = Field(default=0.1, ge=0)
 
     @field_validator("log_level", mode="before")
     @classmethod

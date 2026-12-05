@@ -35,6 +35,7 @@ class ErrorCode(StrEnum):
     SERVER_BUSY = "server_busy"
     SANDBOX_TIMEOUT = "sandbox_timeout"
     LLM_UNAVAILABLE = "llm_unavailable"
+    REPO_MAP_FAILED = "repo_map_failed"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -53,6 +54,7 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.SERVER_BUSY: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SANDBOX_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
     ErrorCode.LLM_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.REPO_MAP_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {
