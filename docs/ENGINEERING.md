@@ -58,6 +58,14 @@ class AppError(Exception):
 - Dependency injection: resources created in lifespan and passed in.
 - No magic numbers: limits live in Settings.
 
+## Repo map (app/repomap)
+- `build_repo_map(repo_root, settings)` is blocking; async code calls `await map_repo(...)`, which runs it in `asyncio.to_thread`. One tree-sitter `Parser` per call (parsers are not thread-safe); the `Language` is a shared constant.
+- Output must be deterministic: sort everything, store relative POSIX paths only, never store times or absolute paths, bound work with caps rather than timeouts.
+- Changing the map format: bump `REPO_MAP_SCHEMA_VERSION`, run `uv run pytest tests/repomap/test_golden.py --update-golden`, and review the golden diff in the PR.
+- Repo text is untrusted: everything rendered for a prompt goes through `clean_text` (one line, printable, length-capped).
+- Edge-case files (CRLF, latin-1, NUL bytes, oversized, symlinks, vendored folders) are created in `tmp_path` by tests, never committed: `.gitignore` and `eol=lf` would change them.
+- Dev CLI: `uv run python -m app.repomap <path> [--budget N] [--json]`.
+
 ## Agentic patterns used
 | Concept | Where |
 |---|---|

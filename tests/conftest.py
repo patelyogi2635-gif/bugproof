@@ -15,6 +15,20 @@ from app.main import create_app
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--update-golden",
+        action="store_true",
+        default=False,
+        help="Rewrite golden files from the current output instead of comparing against them.",
+    )
+
+
+@pytest.fixture
+def update_golden(request: pytest.FixtureRequest) -> bool:
+    return bool(request.config.getoption("--update-golden"))
+
+
 class EchoBody(BaseModel):
     name: str = Field(min_length=3)
     count: int

@@ -361,6 +361,18 @@ async def resolve_commit_sha(client: httpx.AsyncClient, repo: RepoRef, ref: str,
     return sha
 
 
+def is_test_path(path: PurePosixPath) -> bool:
+    """Tell whether a Python file is a test file, using pytest's usual naming and folder conventions.
+
+    Args:
+        path: Repository-relative POSIX path of a Python file.
+
+    Returns:
+        True when the file sits in a ``tests``/``test`` folder or is named ``test_*.py`` or ``*_test.py``.
+    """
+    return "tests" in path.parts or "test" in path.parts or path.name.startswith("test_") or path.stem.endswith("_test")
+
+
 def summarize_tree(entries: list[dict], truncated: bool) -> TreeStats:
     """Compute file statistics from a recursive Git tree listing.
 
@@ -374,11 +386,7 @@ def summarize_tree(entries: list[dict], truncated: bool) -> TreeStats:
     blobs = [entry for entry in entries if entry.get("type") == "blob"]
     paths = [PurePosixPath(entry["path"]) for entry in blobs]
     python_paths = [path for path in paths if path.suffix == ".py"]
-    test_files = [
-        path
-        for path in python_paths
-        if "tests" in path.parts or "test" in path.parts or path.name.startswith("test_") or path.stem.endswith("_test")
-    ]
+    test_files = [path for path in python_paths if is_test_path(path)]
     return TreeStats(
         total_files=len(blobs),
         total_bytes=sum(entry.get("size", 0) for entry in blobs),

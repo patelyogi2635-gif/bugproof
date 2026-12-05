@@ -1,0 +1,30 @@
+# Repo map: 8 of 8 Python files, signatures only, most bug-prone first
+pkg/core.py  [score 0.78 | imported by 1 | complexity 9 | untested | 45 lines]
+  class BadSignature(Exception)  L11
+  class Signer  L15
+    def __init__(self, secret_key: str | bytes, salt: str = "pkg.Signer", sep: str = ".") -> None  L18
+    def get_signature(self, value: bytes) -> bytes  L23
+    def sign(self, value: str | bytes) -> bytes  L27
+    def unsign(self, signed: str | bytes) -> bytes  L31
+    async def fetch_key(self, url: str, *, timeout: float = 5.0) -> bytes  L44
+  def dump_signed(signer: Signer, payload: dict) -> bytes  L57
+pkg/utils.py  [score 0.46 | imported by 4 | complexity 3 | 11 lines]
+  def slugify(text: str, separator: str = "-") -> str  L6
+  def want_bytes(value: str | bytes, encoding: str = "utf-8") -> bytes  L11
+  def chunks(items: list[int], size: int) -> list[list[int]]  L17
+pkg/formats/json_format.py  [score 0.39 | imported by 1 | complexity 2 | untested | 10 lines]
+  def dumps(payload: dict) -> str  L9
+  def loads(data: str | bytes) -> dict  L14
+pkg/broken.py  [score 0.22 | untested | 10 lines | syntax errors]
+  def before(text)  L4
+  def broken()  L8
+  class StillParsed  L12
+    def method(self) -> None  L13
+  def after(value: int) -> int  L17
+pkg/cli.py  [score 0.22 | untested | 9 lines]
+  def main(value: str, secret: str = "this default is deliberately very long so that the rendered signature has to be truncated by the repo map before it reaches a prompt, which keeps hostile default...  L8
+pkg/__init__.py  [score 0.21 | untested | 3 lines]
+pkg/formats/__init__.py  [score 0.20 | untested | 0 lines]
+tests/test_utils.py
+  def test_slugify()  L4
+  def test_chunks()  L8
