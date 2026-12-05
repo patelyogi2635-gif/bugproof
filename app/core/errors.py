@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 INTERNAL_ERROR_MESSAGE = "Internal server error"
 VALIDATION_ERROR_MESSAGE = "Request validation failed"
 FALLBACK_HTTP_ERROR_MESSAGE = "HTTP error"
+RETRY_AFTER_DETAIL = "retry_after_s"
 
 
 class ErrorCode(StrEnum):
@@ -30,6 +31,8 @@ class ErrorCode(StrEnum):
     GITHUB_RATE_LIMITED = "github_rate_limited"
     UPSTREAM_FAILED = "upstream_failed"
     CLONE_FAILED = "clone_failed"
+    PATH_NOT_ALLOWED = "path_not_allowed"
+    SERVER_BUSY = "server_busy"
     SANDBOX_TIMEOUT = "sandbox_timeout"
     LLM_UNAVAILABLE = "llm_unavailable"
 
@@ -46,6 +49,8 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.GITHUB_RATE_LIMITED: HTTPStatus.TOO_MANY_REQUESTS,
     ErrorCode.UPSTREAM_FAILED: HTTPStatus.BAD_GATEWAY,
     ErrorCode.CLONE_FAILED: HTTPStatus.BAD_GATEWAY,
+    ErrorCode.PATH_NOT_ALLOWED: HTTPStatus.FORBIDDEN,
+    ErrorCode.SERVER_BUSY: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SANDBOX_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
     ErrorCode.LLM_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
 }
@@ -133,8 +138,25 @@ def summarize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
     ]
 
 
+def build_retry_after_header(details: Mapping[str, Any]) -> dict[str, str] | None:
+    """Build a Retry-After header when an error tells the client how long to wait.
+
+    Args:
+        details: Details of an AppError.
+
+    Returns:
+        ``{"Retry-After": "<seconds>"}`` when ``details["retry_after_s"]`` is a non-negative int, otherwise None.
+    """
+    value = details.get(RETRY_AFTER_DETAIL)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return {"Retry-After": str(value)}
+    return None
+
+
 async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
     """Turn an AppError raised by a controller into its mapped HTTP response.
+
+    A ``retry_after_s`` integer in the details also becomes a Retry-After header.
 
     Args:
         request: Failing request.
@@ -146,7 +168,7 @@ async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
     status_code = STATUS_BY_CODE[exc.code]
     level = logging.ERROR if status_code >= HTTPStatus.INTERNAL_SERVER_ERROR else logging.INFO
     logger.log(level, "app_error", extra={"code": exc.code.value, "status": int(status_code)})
-    return error_response(exc.code, exc.message, exc.details)
+    return error_response(exc.code, exc.message, exc.details, headers=build_retry_after_header(exc.details))
 
 
 async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

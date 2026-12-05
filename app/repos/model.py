@@ -1,6 +1,13 @@
 from datetime import datetime
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
+
+
+class InspectionWarning(StrEnum):
+    NO_TEST_FILES = "no_test_files"
+    NO_DEPENDENCY_FILES = "no_dependency_files"
+    ARCHIVED = "archived"
 
 
 class RepoFetchRequest(BaseModel):
@@ -46,6 +53,7 @@ class RepoInspection(BaseModel):
     ref: str
     commit_sha: str
     stats: TreeStats
+    warnings: list[InspectionWarning] = Field(default_factory=list)
 
 
 class RepoSnapshot(BaseModel):

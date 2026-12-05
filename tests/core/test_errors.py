@@ -1,9 +1,10 @@
 from typing import Any
 
 import httpx
+import pytest
 from httpx import AsyncClient
 
-from app.core.errors import STATUS_BY_CODE, ErrorCode, build_error_body
+from app.core.errors import STATUS_BY_CODE, ErrorCode, build_error_body, build_retry_after_header
 from tests.conftest import SECRET_EXCEPTION_TEXT
 
 
@@ -87,3 +88,19 @@ async def test_unexpected_exception_returns_generic_500_without_leaking(client: 
     assert error["message"] == "Internal server error"
     assert SECRET_EXCEPTION_TEXT not in response.text
     assert "Traceback" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [
+        ({"retry_after_s": 30}, {"Retry-After": "30"}),
+        ({"retry_after_s": 0}, {"Retry-After": "0"}),
+        ({}, None),
+        ({"retry_after_s": -1}, None),
+        ({"retry_after_s": "30"}, None),
+        ({"retry_after_s": True}, None),
+        ({"retry_after_s": 1.5}, None),
+    ],
+)
+def test_retry_after_header_only_for_valid_seconds(details: dict[str, Any], expected: dict[str, str] | None) -> None:
+    assert build_retry_after_header(details) == expected

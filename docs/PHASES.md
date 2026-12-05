@@ -4,16 +4,17 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
 
 ## Current status
 - Done before Phase 0: repo fetch prototype in `app/` (model.py, controller.py, routers.py, main.py). Tested manually on Windows on 2026-12-05: `/repos/inspect` and `/repos/fetch` work against `pallets/itsdangerous` (pinned SHA 672971d66a2ef9f85151e53283113f33d642dabd).
-- Phase 0 built on 2026-12-05: `app/core/` (config, errors, logging, middleware), `/health`, 38 tests, CI workflow, `.gitattributes`, `.python-version`. Local gate passed (uv sync --locked, ruff check, ruff format --check, pytest: 38 passed). CI not run yet because the GitHub remote does not exist; the phase is done when CI is green on the PR.
-- Known gaps left for Phase 1: the prototype controller still raises HTTPException (it already gets the standard error shape through the global handler, with code `http_error`); the prototype still has a few hardcoded numbers (httpx pool limits, backoff); `/repos/fetch` clones inside the request (moves to the worker in Phase 3).
-- Next: push Phase 0, get CI green, then Phase 1.
+- Phase 0 done on 2026-12-05: `app/core/` (config, errors, logging, middleware), `/health`, CI workflow. Merged as PR #1.
+- Phase 1 built on 2026-12-05: prototype moved into `app/repos/` (controller, model, routers) using AppError and Settings. Added strict ref validation plus percent-encoded API paths, primary/secondary rate-limit handling with Retry-After, backoff with jitter, a bounded clone semaphore (`SERVER_BUSY` 503 + Retry-After), `warnings` on RepoInspection, a case-insensitive `.git` path guard, and `PATH_NOT_ALLOWED`. Local gate passed: ruff check, ruff format --check, pytest -m "not network" (178 passed, 1 skipped: symlink test needs symlink rights on Windows, runs on Linux CI), pytest -m network (1 passed: real clone of pallets/itsdangerous at 672971d). Done when CI is green on the PR.
+- Known gaps for later phases: `/repos/fetch` still clones inside the request and returns the server's absolute `local_path` (Phase 3 moves cloning to the worker); successful workspaces are never deleted (Phase 3 adds a cleanup TTL); a client disconnect during a clone can leave a workspace behind, because the git thread keeps running until its timeout (Phase 3).
+- Next: push Phase 1, get CI green, merge, tag `v0.2.0`, then Phase 2.
 
 ## Phase table
 
 | # | Phase | Build | Test gate (done when) | Status |
 |---|---|---|---|---|
-| 0 | Foundation | `app/core/` (config.py, errors.py with AppError + ErrorCode + handlers, logging.py with JSON logs and request_id middleware), `/health`, ruff, pytest, GitHub Actions CI | Every error response has the same shape; logs carry request_id; CI green | local gate passed, waiting for CI |
-| 1 | Ingest | Move the prototype into `app/repos/`, switch to AppError and Settings from core | Unit tests with httpx MockTransport (URL parsing, 404, rate limit, retry on 503, size limits); one real clone test marked `network`; path-escape tests | todo |
+| 0 | Foundation | `app/core/` (config.py, errors.py with AppError + ErrorCode + handlers, logging.py with JSON logs and request_id middleware), `/health`, ruff, pytest, GitHub Actions CI | Every error response has the same shape; logs carry request_id; CI green | done (PR #1) |
+| 1 | Ingest | Move the prototype into `app/repos/`, switch to AppError and Settings from core | Unit tests with httpx MockTransport (URL parsing, 404, rate limit, retry on 503, size limits); one real clone test marked `network`; path-escape tests | local gate passed, waiting for CI |
 | 2 | Repo map | `app/repomap/`: tree-sitter outline per file (classes, functions, signatures), import graph, hotspot ranking | Fixture repo gives the exact expected map; malformed .py files do not crash it; runs in `asyncio.to_thread` | todo |
 | 3 | Runs + worker | `app/runs/`: Postgres tables (runs, findings, events), ARQ worker (`worker.py`), `POST /runs` returns run_id, SSE progress stream, docker-compose for postgres + redis | Status moves queued -> running -> done/failed; a killed worker leaves the run failed, not stuck; 10 concurrent runs stay isolated | todo |
 | 4 | Sandbox | `app/sandbox/`: one Docker container per run, install deps (uv), run pytest with JUnit XML, parse results | Passing and failing fixture repos report correctly; infinite loop times out; network blocked during tests; writes outside the repo fail; non-root user | todo |

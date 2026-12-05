@@ -15,16 +15,24 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.1.0"
+    app_version: str = "0.2.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
     github_api_url: str = "https://api.github.com"
     http_timeout_s: float = Field(default=15.0, gt=0)
     http_max_retries: int = Field(default=3, ge=0, le=10)
+    http_backoff_base_s: float = Field(default=0.5, ge=0)
+    http_backoff_max_s: float = Field(default=8.0, ge=0)
+    github_max_connections: int = Field(default=20, gt=0)
+    github_max_keepalive: int = Field(default=10, ge=0)
     max_repo_size_mb: int = Field(default=50, gt=0)
     max_files: int = Field(default=3000, gt=0)
     clone_timeout_s: float = Field(default=120.0, gt=0)
+    max_concurrent_clones: int = Field(default=4, gt=0)
+    clone_queue_timeout_s: float = Field(default=10.0, gt=0)
+    server_busy_retry_after_s: int = Field(default=10, ge=1)
+    git_stderr_max_chars: int = Field(default=500, gt=0)
     workspace_root: Path = Path("workspaces")
 
     @field_validator("log_level", mode="before")

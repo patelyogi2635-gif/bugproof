@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import FastAPI
 from httpx import AsyncClient
 
@@ -17,6 +19,7 @@ async def test_lifespan_opens_and_closes_shared_resources(app: FastAPI, settings
     async with lifespan(app):
         github_client = app.state.github_client
         assert not github_client.is_closed
+        assert isinstance(app.state.clone_slots, asyncio.Semaphore)
         assert settings.workspace_root.is_dir()
 
     assert github_client.is_closed
