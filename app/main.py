@@ -5,13 +5,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.controller import build_github_client
 from app.core.config import Settings
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
 from app.health.routers import router as health_router
-from app.routers import router as repo_router
+from app.repos.controller import build_github_client
+from app.repos.routers import router as repo_router
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +26,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
     app.state.github_client = build_github_client(settings)
+    app.state.clone_slots = asyncio.Semaphore(settings.max_concurrent_clones)
     logger.info(
         "startup",
         extra={
             "version": settings.app_version,
             "github_token_configured": settings.github_token is not None,
             "workspace_root": str(settings.workspace_root),
+            "max_concurrent_clones": settings.max_concurrent_clones,
         },
     )
     try:
