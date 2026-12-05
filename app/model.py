@@ -1,21 +1,6 @@
 from datetime import datetime
-from pathlib import Path
 
-from pydantic import BaseModel, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="BUGPROOF_", extra="ignore")
-
-    github_token: SecretStr | None = None
-    github_api_url: str = "https://api.github.com"
-    http_timeout_s: float = 15.0
-    http_max_retries: int = 3
-    max_repo_size_mb: int = 50
-    max_files: int = 3000
-    clone_timeout_s: float = 120.0
-    workspace_root: Path = Path("/tmp/bugproof/workspaces")
+from pydantic import BaseModel, Field
 
 
 class RepoFetchRequest(BaseModel):

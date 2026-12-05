@@ -29,6 +29,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 - After each solution add a short "Production Review": resource lifecycle, concurrency and multi-user safety, DB behavior, failure handling, performance, scalability, bottlenecks, security, what changes at 1K and 10K users. Also suggest tests: normal, failure, concurrency, edge cases.
 - Production quality by default, but do not over-engineer simple things.
 - When a phase finishes or a decision is made, update `docs/PHASES.md` and `docs/DECISIONS.md`.
+- Never run git commands (branch, add, commit, push, tag). The user runs all git. Instead, tell the user which git commands to run.
 
 ## Code style
 - Functions only. No classes except Pydantic models, Enums, and the single `AppError` exception.
@@ -42,7 +43,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 
 ## Errors, async and logging
 - Controllers raise `AppError(ErrorCode, message, details)`. Never `HTTPException` in controllers, because the worker calls them too.
-- One global handler maps ErrorCode to an HTTP status and returns `{"error": {"code", "message", "request_id"}}`.
+- One global handler maps ErrorCode to an HTTP status and returns `{"error": {"code", "message", "request_id", "details"}}`; `details` is always present (`{}` when empty).
 - Catch specific exceptions only, at library boundaries, and re-raise as AppError with `from exc`. No bare `except`, no `except: pass`.
 - Retry only transient failures (timeouts, 429, 5xx) with exponential backoff. Every external call has a timeout.
 - async for I/O (GitHub, LLM, DB, Redis). Blocking work (subprocess, heavy parsing) runs through `asyncio.to_thread`.
@@ -57,7 +58,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 - Lint and format: `uv run ruff check .` then `uv run ruff format .`
 
 ## Git workflow
-One branch per phase (`phase-N-short-name`), PR into `main`, CI must be green, merge, tag `vX.Y.0`.
+One branch per phase (`phase-N-short-name`), PR into `main`, CI must be green, merge, tag `v0.(N+1).0` (Phase 0 = `v0.1.0`, Phase 1 = `v0.2.0`, and so on). The user runs every git command.
 
 ## Reference docs (read when relevant)
 - `docs/ARCHITECTURE.md`: pipeline, components, tech stack with alternatives, security design
