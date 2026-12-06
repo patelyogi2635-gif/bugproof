@@ -15,9 +15,11 @@ from app.repos.controller import (
     build_git_env,
     checkout_commit,
     inspect_repo,
+    is_within,
     remove_tree_blocking,
     remove_workspace,
     resolve_inside_repo,
+    retry_writable_handler,
     run_git,
 )
 from tests.repos.github_fakes import SHA, build_settings
@@ -141,16 +143,108 @@ async def test_job_timeout_around_git_kills_the_tree(settings: Settings, git_rep
     assert await no_late_write(git_repo)
 
 
-def test_remove_tree_clears_read_only_files(tmp_path: Path) -> None:
+@pytest.fixture
+def chmod_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real_chmod = os.chmod
+
+    def recording(path: str, mode: int, *args: object, **kwargs: object) -> None:
+        calls.append(os.path.abspath(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", recording)
+    return calls
+
+
+@pytest.fixture
+def nested_root(tmp_path: Path) -> Path:
+    root = tmp_path / "parent" / "ws"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "file.txt").write_text("x")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected"),
+    [("ws", True), ("ws/sub/file.txt", True), ("ws/./sub", True), (".", False), ("ws2", False), ("ws/../x", False)],
+)
+def test_is_within(tmp_path: Path, relative: str, expected: bool) -> None:
+    assert is_within(str(tmp_path / relative), str(tmp_path / "ws")) is expected
+
+
+def test_remove_tree_clears_read_only_files(tmp_path: Path, chmod_calls: list[str]) -> None:
     root = tmp_path / "ws"
     (root / ".git" / "objects" / "pack").mkdir(parents=True)
     pack = root / ".git" / "objects" / "pack" / "pack-1.pack"
     pack.write_bytes(b"x")
     os.chmod(pack, stat.S_IREAD)
     os.chmod(root / ".git" / "objects" / "pack", stat.S_IREAD | stat.S_IEXEC)
+    chmod_calls.clear()
 
     assert remove_tree_blocking(root) == []
     assert not root.exists()
+    assert all(is_within(path, str(root)) for path in chmod_calls)
+
+
+def test_failed_root_delete_never_touches_the_root_parent(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    handler = retry_writable_handler(str(nested_root), left)
+
+    handler(os.rmdir, str(nested_root), PermissionError("refused"))
+
+    assert left == [str(nested_root)]
+    assert os.path.abspath(nested_root.parent) not in chmod_calls
+    assert chmod_calls == [os.path.abspath(nested_root)]
+
+
+def test_failed_child_delete_changes_only_entries_inside_the_root(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    target = nested_root / "sub" / "file.txt"
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(target), PermissionError("refused"))
+
+    assert left == [] and not target.exists()
+    assert chmod_calls == [os.path.abspath(target.parent), os.path.abspath(target)]
+
+
+def test_path_outside_the_root_is_never_changed(nested_root: Path, tmp_path: Path, chmod_calls: list[str]) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me")
+    left: list[str] = []
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(outside), PermissionError("refused"))
+
+    assert left == [str(outside)]
+    assert chmod_calls == []
+    assert outside.read_text() == "keep me"
+
+
+def test_symlink_inside_the_root_is_not_followed(nested_root: Path, tmp_path: Path, chmod_calls: list[str]) -> None:
+    target = tmp_path / "secret.txt"
+    target.write_text("secret")
+    link = nested_root / "link.txt"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this OS user cannot create symlinks")
+    left: list[str] = []
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(link), PermissionError("refused"))
+
+    assert os.path.abspath(target) not in chmod_calls
+    assert os.path.abspath(link) not in chmod_calls
+    assert target.read_text() == "secret"
+
+
+def test_non_delete_failures_are_recorded_not_retried(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    handler = retry_writable_handler(str(nested_root), left)
+
+    handler(os.open, str(nested_root / "sub"), PermissionError("refused"))
+    handler(os.scandir, str(nested_root / "sub"), PermissionError("refused"))
+
+    assert left == [str(nested_root / "sub")] * 2
+    assert chmod_calls == []
 
 
 def test_remove_tree_of_missing_folder_is_fine(tmp_path: Path) -> None:

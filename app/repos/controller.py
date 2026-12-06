@@ -48,6 +48,7 @@ GIT_SAFE_CONFIG = ["-c", "core.symlinks=false", "-c", "protocol.file.allow=never
 HIDDEN_ENV_PREFIX = "BUGPROOF_"
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
+DELETE_FUNCTIONS = (os.unlink, os.remove, os.rmdir)
 
 
 def is_valid_ref(ref: str) -> bool:
@@ -788,8 +789,77 @@ async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
             close_kill_group(job)
 
 
+def is_within(candidate: str, root: str) -> bool:
+    """Tell whether a path is the root itself or lies inside it, comparing absolute, case-normalized paths.
+
+    The check is lexical on purpose: it never follows symlinks, so a link inside the root that points elsewhere
+    is judged by where it sits, not by its target (callers must still refuse to chmod links).
+
+    Args:
+        candidate: Path to check.
+        root: Root folder.
+
+    Returns:
+        True for the root and anything under it; False for its parent, siblings and other drives.
+    """
+    candidate_abs = os.path.normcase(os.path.abspath(candidate))
+    root_abs = os.path.normcase(os.path.abspath(root))
+    try:
+        return os.path.commonpath([candidate_abs, root_abs]) == root_abs
+    except ValueError:
+        return False
+
+
+def make_writable(target: str, root: str) -> None:
+    """Give the owner write access to one entry of the tree being deleted, and to nothing else.
+
+    Args:
+        target: File or folder to change.
+        root: Root of the tree being deleted; paths outside it and symlinks (``chmod`` would follow them) are
+            left untouched.
+
+    Raises:
+        OSError: When the permission change fails.
+    """
+    if not is_within(target, root) or os.path.islink(target):
+        return
+    os.chmod(target, stat.S_IRWXU if os.path.isdir(target) else stat.S_IREAD | stat.S_IWRITE)
+
+
+def retry_writable_handler(root: str, left: list[str]) -> Callable[[Callable[..., object], str, BaseException], None]:
+    """Build the ``shutil.rmtree`` error handler that retries a refused delete once after making it writable.
+
+    Windows refuses to delete a file with the read-only flag (git sets it on object files); Linux refuses to delete
+    an entry of a folder without write permission. So both the entry and its parent are made writable, but only
+    when they lie inside ``root``: the root's own parent and anything outside the tree are never changed. Only
+    deletes are retried; a failed ``open``, ``lstat`` or ``scandir`` is recorded as left over.
+
+    Args:
+        root: Absolute path of the tree being deleted.
+        left: List that receives every path that could not be deleted.
+
+    Returns:
+        A function for ``shutil.rmtree(..., onexc=...)``.
+    """
+
+    def retry_writable(function: Callable[..., object], failed: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        if function not in DELETE_FUNCTIONS or not is_within(failed, root):
+            left.append(failed)
+            return
+        try:
+            make_writable(os.path.dirname(failed), root)
+            make_writable(failed, root)
+            function(failed)
+        except OSError:
+            left.append(failed)
+
+    return retry_writable
+
+
 def remove_tree_blocking(path: Path) -> list[str]:
-    """Delete a folder tree, clearing the read-only flag that Windows sets on git object files.
+    """Delete a folder tree, making read-only entries inside it writable when a delete is refused.
 
     Args:
         path: Folder to delete; a missing folder is fine.
@@ -798,17 +868,7 @@ def remove_tree_blocking(path: Path) -> list[str]:
         Paths that could not be deleted (empty when everything is gone).
     """
     left: list[str] = []
-
-    def retry_writable(function: Callable[[str], object], failed: str, exc: BaseException) -> None:
-        if isinstance(exc, FileNotFoundError):
-            return
-        try:
-            os.chmod(failed, stat.S_IWRITE)
-            function(failed)
-        except OSError:
-            left.append(failed)
-
-    shutil.rmtree(path, onexc=retry_writable)
+    shutil.rmtree(path, onexc=retry_writable_handler(os.path.abspath(path), left))
     return left
 
 

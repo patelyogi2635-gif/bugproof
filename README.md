@@ -14,7 +14,7 @@ Copy-Item .env.example .env
 docker compose up -d postgres
 docker compose ps
 uv run alembic upgrade head
-uv run uvicorn app.main:app --reload
+uv run uvicorn app.main:create_app --factory --reload
 ```
 
 Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.

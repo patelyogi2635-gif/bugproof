@@ -53,7 +53,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 
 ## Commands (PowerShell, from repo root)
 - Install: `uv sync`
-- Run API: `uv run uvicorn app.main:app --reload`
+- Run API: `uv run uvicorn app.main:create_app --factory --reload`
 - Postgres: `docker compose up -d postgres`, then `uv run alembic upgrade head`
 - Tests: `uv run pytest -m "not network"` (DB tests need `$env:BUGPROOF_TEST_DATABASE_URL` pointing at the `bugproof_test` database; without Docker add `and not db`)
 - Lint and format: `uv run ruff check .` then `uv run ruff format .`

@@ -76,6 +76,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(repo_router, prefix="/repos", tags=["repos"])
     app.include_router(runs_router, prefix="/runs", tags=["runs"])
     return app
-
-
-app = create_app()

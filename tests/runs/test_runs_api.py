@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -18,6 +19,7 @@ from app.repos.routers import get_github_client
 from app.runs.controller import transition_run
 from app.runs.model import RunStatus
 from app.runs.repository import insert_run, list_events, runs
+from tests.conftest import TEST_DATABASE_URL_ENV
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import (
     FULL_NAME,
@@ -35,6 +37,21 @@ from tests.repos.github_fakes import (
 @pytest.fixture
 def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
     return build_settings(tmp_path, database_url=migrated_database_url)
+
+
+STRAY_DEDUPE_ENV = "BUGPROOF_RUN_DEDUPE_WINDOW_S"
+
+
+@pytest.fixture(scope="module")
+def stray_dedupe_window() -> Iterator[None]:
+    """Put ``BUGPROOF_RUN_DEDUPE_WINDOW_S=0`` in the process environment the way a developer's shell would.
+
+    Module scope on purpose: pytest sets it up before the per-test autouse isolation runs, so the test sees what
+    the isolation leaves behind, not a variable that was never there.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(STRAY_DEDUPE_ENV, "0")
+        yield
 
 
 @pytest.fixture
@@ -288,3 +305,18 @@ async def test_reuse_still_works_when_the_queue_is_full(
     again = await api.post("/runs", json={"repo_url": REPO_URL})
 
     assert again.status_code == 200 and again.json()["id"] == first["id"]
+
+
+async def test_stray_dedupe_window_in_the_shell_does_not_disable_reuse(
+    stray_dedupe_window: None, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    assert STRAY_DEDUPE_ENV not in os.environ
+    assert TEST_DATABASE_URL_ENV in os.environ
+    assert settings.run_dedupe_window_s == Settings.model_fields["run_dedupe_window_s"].default > 0
+
+    first = await api.post("/runs", json={"repo_url": REPO_URL})
+    second = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json()["id"] == first.json()["id"]
+    assert await count_runs(db_engine) == 1
