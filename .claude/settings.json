@@ -58,7 +58,17 @@
       "PowerShell(git branch -d *)",
       "PowerShell(git cherry-pick *)",
       "PowerShell(git revert *)",
-      "PowerShell(git config *)"
+      "PowerShell(git config *)",
+      "Bash(docker compose down -v)",
+      "Bash(docker compose down -v *)",
+      "Bash(docker volume rm *)",
+      "Bash(docker system prune)",
+      "Bash(docker system prune *)",
+      "PowerShell(docker compose down -v)",
+      "PowerShell(docker compose down -v *)",
+      "PowerShell(docker volume rm *)",
+      "PowerShell(docker system prune)",
+      "PowerShell(docker system prune *)"
     ]
   }
 }

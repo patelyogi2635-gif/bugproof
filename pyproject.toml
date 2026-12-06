@@ -12,6 +12,9 @@ dependencies = [
     "pydantic-settings>=2.3",
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-python>=0.25,<0.26",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
 ]
 
 [dependency-groups]
@@ -33,6 +36,7 @@ pythonpath = ["."]
 markers = [
     "network: needs real network access",
     "e2e: full end-to-end run",
+    "db: needs a real PostgreSQL; set BUGPROOF_TEST_DATABASE_URL (added automatically to tests that use the database)",
 ]
 
 [tool.ruff]

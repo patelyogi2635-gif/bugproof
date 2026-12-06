@@ -1,18 +1,105 @@
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from alembic import command
 from fastapi import APIRouter, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
+from app.core.db import build_alembic_config, build_engine
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import get_request_id
 from app.main import create_app
+from app.runs.repository import metadata
 
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
+TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
+TEST_DATABASE_SUFFIX = "_test"
+DB_FIXTURE = "migrated_database_url"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test that uses the database with ``db``, before ``-m`` filtering runs.
+
+    Args:
+        items: Collected tests.
+    """
+    for item in items:
+        if DB_FIXTURE in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.db)
+
+
+def read_test_database_url() -> str:
+    """Read the test database URL and refuse anything that is not a dedicated test database.
+
+    Returns:
+        The test database URL.
+    """
+    url = os.environ.get(TEST_DATABASE_URL_ENV)
+    if not url:
+        pytest.fail(
+            f"{TEST_DATABASE_URL_ENV} is not set. Start Postgres with 'docker compose up -d postgres' and set it, "
+            'or skip database tests with -m "not db".',
+            pytrace=False,
+        )
+    name = make_url(url).database or ""
+    if not name.endswith(TEST_DATABASE_SUFFIX):
+        pytest.fail(
+            f"Refusing to use database '{name}': its name must end with '{TEST_DATABASE_SUFFIX}'.", pytrace=False
+        )
+    return url
+
+
+async def reset_schema(url: str) -> None:
+    """Drop and recreate the public schema so every session starts from an empty database.
+
+    Args:
+        url: Test database URL.
+    """
+    engine = create_async_engine(url, poolclass=NullPool)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_database_url() -> str:
+    """Empty the test database and migrate it to head once per session.
+
+    Sync on purpose: Alembic's env.py calls ``asyncio.run``, which cannot run inside a running event loop.
+    """
+    url = read_test_database_url()
+    asyncio.run(reset_schema(url))
+    command.upgrade(build_alembic_config(url), "head")
+    return url
+
+
+@pytest.fixture
+async def db_engine(migrated_database_url: str, settings: Settings) -> AsyncIterator[AsyncEngine]:
+    """Give each test its own engine on a freshly emptied database.
+
+    The engine is per test because asyncpg connections belong to one event loop, and each test has its own loop.
+    """
+    engine = build_engine(settings, url=migrated_database_url)
+    tables = ", ".join(table.name for table in metadata.sorted_tables)
+    async with engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
