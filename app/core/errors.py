@@ -40,6 +40,10 @@ class ErrorCode(StrEnum):
     INVALID_RUN_TRANSITION = "invalid_run_transition"
     DB_UNAVAILABLE = "db_unavailable"
     SCHEMA_OUTDATED = "schema_outdated"
+    WORKER_LOST = "worker_lost"
+    RUN_TIMEOUT = "run_timeout"
+    LEASE_LOST = "lease_lost"
+    MAP_NOT_READY = "map_not_ready"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -63,6 +67,10 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.INVALID_RUN_TRANSITION: HTTPStatus.CONFLICT,
     ErrorCode.DB_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SCHEMA_OUTDATED: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.WORKER_LOST: HTTPStatus.INTERNAL_SERVER_ERROR,
+    ErrorCode.RUN_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
+    ErrorCode.LEASE_LOST: HTTPStatus.CONFLICT,
+    ErrorCode.MAP_NOT_READY: HTTPStatus.CONFLICT,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

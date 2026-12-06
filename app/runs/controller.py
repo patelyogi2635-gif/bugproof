@@ -244,7 +244,9 @@ async def transition_run(
 ) -> RunOut:
     """Move a run to a new state and record a ``status_changed`` event in the same transaction.
 
-    Used by the worker (Phase 3b). The move is a compare-and-set, so of two concurrent callers only one wins.
+    For moves outside the worker's lease, such as failing a queued run. Runs start only through the worker's
+    claim, so ``running`` is never a valid target here. The move is a compare-and-set, so of two concurrent
+    callers only one wins.
 
     Args:
         engine: Shared engine.
@@ -258,9 +260,15 @@ async def transition_run(
         The updated run.
 
     Raises:
-        AppError: RUN_NOT_FOUND for an unknown run; INVALID_RUN_TRANSITION when the state machine does not allow
-            the move from the run's current state (or another caller moved it first).
+        AppError: RUN_NOT_FOUND for an unknown run; INVALID_RUN_TRANSITION when the target is ``running``, or the
+            state machine does not allow the move from the run's current state (or another caller moved it first).
     """
+    if target == RunStatus.RUNNING:
+        raise AppError(
+            ErrorCode.INVALID_RUN_TRANSITION,
+            "Runs start only when a worker claims them",
+            {"run_id": str(run_id), "to": target.value},
+        )
     async with transaction(engine, settings) as conn:
         record = await transition_status(conn, run_id, target, allowed_sources(target), error_code, error_message)
         if record is None:

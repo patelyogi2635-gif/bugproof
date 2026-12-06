@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import Annotated
 
@@ -47,6 +48,20 @@ CONNECT_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
 )
 QUERY_ERRORS: tuple[type[BaseException], ...] = (sa_exc.OperationalError, sa_exc.InterfaceError)
+
+
+def load_all_tables() -> MetaData:
+    """Import every feature repository so its tables are registered on the shared metadata.
+
+    Tables live next to the feature that owns them, so code that needs all of them (Alembic, the drift test,
+    the test database reset) calls this first.
+
+    Returns:
+        The shared MetaData with every table.
+    """
+    import_module("app.runs.repository")
+    import_module("app.repomap.repository")
+    return metadata
 
 
 def require_database_url(settings: Settings) -> str:

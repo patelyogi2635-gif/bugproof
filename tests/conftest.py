@@ -14,11 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
-from app.core.db import build_alembic_config, build_engine
+from app.core.db import build_alembic_config, build_engine, load_all_tables
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import get_request_id
 from app.main import create_app
-from app.runs.repository import metadata
 
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
@@ -93,7 +92,7 @@ async def db_engine(migrated_database_url: str, settings: Settings) -> AsyncIter
     The engine is per test because asyncpg connections belong to one event loop, and each test has its own loop.
     """
     engine = build_engine(settings, url=migrated_database_url)
-    tables = ", ".join(table.name for table in metadata.sorted_tables)
+    tables = ", ".join(table.name for table in load_all_tables().sorted_tables)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
     try:

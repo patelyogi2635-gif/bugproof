@@ -72,7 +72,7 @@ def test_pool_timeout_is_classified_as_pool_exhausted() -> None:
 
 
 def test_migration_head_is_latest_revision() -> None:
-    assert migration_head() == "0001"
+    assert migration_head() == "0002"
 
 
 async def test_unreachable_database_fails_fast_with_retry_after(caplog: pytest.LogCaptureFixture) -> None:

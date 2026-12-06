@@ -208,13 +208,13 @@ async def test_list_rejects_bad_parameters(api: AsyncClient, params: dict) -> No
 async def test_transition_path_records_events(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run_id = UUID((await api.post("/runs", json={"repo_url": REPO_URL})).json()["id"])
 
-    await transition_run(db_engine, run_id, RunStatus.RUNNING, settings)
-    done = await transition_run(db_engine, run_id, RunStatus.DONE, settings)
+    failed = await transition_run(db_engine, run_id, RunStatus.FAILED, settings, "cancelled", "Cancelled")
 
-    assert done.status == RunStatus.DONE and done.started_at and done.finished_at
+    assert failed.status == RunStatus.FAILED and failed.finished_at
     async with transaction(db_engine, settings) as conn:
-        events = await list_events(conn, done.id, 0, 10)
-    assert [(event.seq, event.data.get("status")) for event in events] == [(1, None), (2, "running"), (3, "done")]
+        events = await list_events(conn, failed.id, 0, 10)
+    assert [(event.seq, event.data.get("status")) for event in events] == [(1, None), (2, "failed")]
+    assert events[1].data["error_code"] == "cancelled"
 
 
 async def test_invalid_transition_is_409_and_unknown_run_is_404(
@@ -224,20 +224,23 @@ async def test_invalid_transition_is_409_and_unknown_run_is_404(
     await transition_run(db_engine, run_id, RunStatus.FAILED, settings)
 
     with pytest.raises(AppError) as invalid:
-        await transition_run(db_engine, run_id, RunStatus.RUNNING, settings)
+        await transition_run(db_engine, run_id, RunStatus.DONE, settings)
     with pytest.raises(AppError) as missing:
+        await transition_run(db_engine, uuid4(), RunStatus.FAILED, settings)
+    with pytest.raises(AppError) as start:
         await transition_run(db_engine, uuid4(), RunStatus.RUNNING, settings)
 
     assert invalid.value.code == ErrorCode.INVALID_RUN_TRANSITION
     assert invalid.value.details["from"] == "failed"
     assert missing.value.code == ErrorCode.RUN_NOT_FOUND
+    assert start.value.code == ErrorCode.INVALID_RUN_TRANSITION
 
 
 async def test_ready_when_schema_is_at_head(api: AsyncClient) -> None:
     response = await api.get("/health/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": "0001"}}
+    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": "0002"}}
 
 
 async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> None:
@@ -245,4 +248,4 @@ async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> 
 
     error = assert_error_shape(await api.get("/health/ready"), 503, "schema_outdated")
 
-    assert error["details"] == {"current": "0001", "expected": "9999"}
+    assert error["details"] == {"current": "0002", "expected": "9999"}

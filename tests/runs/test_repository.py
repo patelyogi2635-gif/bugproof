@@ -12,6 +12,7 @@ from app.core.errors import AppError, ErrorCode
 from app.runs.model import ALLOWED_TRANSITIONS, EventType, RunRecord, RunStatus
 from app.runs.repository import (
     append_event,
+    claim_next_run,
     events,
     find_reusable_run,
     get_run,
@@ -87,13 +88,25 @@ async def test_duplicate_run_id_is_rejected(db_engine: AsyncEngine, settings: Se
             await insert_run(conn, created.id, REPO, URL, "main", make_sha(2))
 
 
+async def claim(engine: AsyncEngine, settings: Settings, worker_id: str = "w1") -> RunRecord | None:
+    async with transaction(engine, settings) as conn:
+        return await claim_next_run(conn, worker_id, 60)
+
+
 async def test_transition_path_sets_timestamps(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
-    running = await move(db_engine, settings, run.id, RunStatus.RUNNING, RunStatus.QUEUED)
-    assert running is not None and running.status == RunStatus.RUNNING
+    running = await claim(db_engine, settings)
+    assert running is not None and running.id == run.id and running.status == RunStatus.RUNNING
     assert running.started_at is not None and running.finished_at is None
     done = await move(db_engine, settings, run.id, RunStatus.DONE, RunStatus.RUNNING)
     assert done is not None and done.finished_at is not None
+    assert (done.lease_token, done.lease_owner, done.lease_expires_at) == (None, None, None)
+
+
+async def test_generic_transition_never_starts_a_run(db_engine: AsyncEngine, settings: Settings) -> None:
+    run = await create(db_engine, settings)
+    with pytest.raises(ValueError, match="claim_next_run"):
+        await move(db_engine, settings, run.id, RunStatus.RUNNING, RunStatus.QUEUED)
 
 
 async def test_failed_transition_stores_error(db_engine: AsyncEngine, settings: Settings) -> None:
@@ -118,13 +131,14 @@ async def test_transition_from_wrong_state_changes_nothing(db_engine: AsyncEngin
 
 
 async def test_transition_of_unknown_run_returns_none(db_engine: AsyncEngine, settings: Settings) -> None:
-    assert await move(db_engine, settings, uuid4(), RunStatus.RUNNING, RunStatus.QUEUED) is None
+    assert await move(db_engine, settings, uuid4(), RunStatus.FAILED, RunStatus.QUEUED) is None
 
 
-async def test_concurrent_start_has_exactly_one_winner(db_engine: AsyncEngine, settings: Settings) -> None:
+async def test_concurrent_finish_has_exactly_one_winner(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
-    froms = tuple(status for status, targets in ALLOWED_TRANSITIONS.items() if RunStatus.RUNNING in targets)
-    results = await asyncio.gather(*(move(db_engine, settings, run.id, RunStatus.RUNNING, *froms) for _ in range(5)))
+    await claim(db_engine, settings)
+    froms = tuple(status for status, targets in ALLOWED_TRANSITIONS.items() if RunStatus.DONE in targets)
+    results = await asyncio.gather(*(move(db_engine, settings, run.id, RunStatus.DONE, *froms) for _ in range(5)))
     assert sum(result is not None for result in results) == 1
 
 
@@ -192,7 +206,7 @@ async def test_reusable_run_found_within_window(db_engine: AsyncEngine, settings
 
 async def test_done_run_is_reused_but_failed_run_is_not(db_engine: AsyncEngine, settings: Settings) -> None:
     done = await create(db_engine, settings, make_sha(1))
-    await move(db_engine, settings, done.id, RunStatus.RUNNING, RunStatus.QUEUED)
+    await claim(db_engine, settings)
     await move(db_engine, settings, done.id, RunStatus.DONE, RunStatus.RUNNING)
     failed = await create(db_engine, settings, make_sha(2))
     await move(db_engine, settings, failed.id, RunStatus.FAILED, RunStatus.QUEUED)

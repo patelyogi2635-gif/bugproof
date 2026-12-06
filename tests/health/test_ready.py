@@ -70,7 +70,7 @@ async def test_liveness_stays_up_when_database_is_down(down_api: AsyncClient) ->
 async def test_lifespan_without_database_url_starts_without_engine(app: FastAPI) -> None:
     async with lifespan(app):
         assert app.state.engine is None
-        assert app.state.migration_head == "0001"
+        assert app.state.migration_head == "0002"
 
 
 async def test_lifespan_builds_and_disposes_engine(tmp_path: Path) -> None:

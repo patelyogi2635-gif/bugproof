@@ -166,18 +166,32 @@ def parse_retry_after(response: httpx.Response) -> float | None:
     return seconds if seconds >= 0 else None
 
 
-def backoff_delay(attempt: int, settings: Settings) -> float:
+def jittered_backoff(attempt: int, base_s: float, max_s: float) -> float:
     """Exponential backoff with jitter, so many clients do not retry at the same moment.
+
+    Args:
+        attempt: Zero-based attempt number that just failed.
+        base_s: Delay ceiling for the first retry.
+        max_s: Largest delay ceiling.
+
+    Returns:
+        Seconds to wait, between half and all of ``min(max_s, base_s * 2**attempt)``.
+    """
+    ceiling = min(max_s, base_s * 2**attempt)
+    return ceiling * random.uniform(0.5, 1.0)
+
+
+def backoff_delay(attempt: int, settings: Settings) -> float:
+    """Backoff between GitHub API retries (``http_backoff_*`` settings).
 
     Args:
         attempt: Zero-based attempt number that just failed.
         settings: Application settings.
 
     Returns:
-        Seconds to sleep, between half and all of ``min(max, base * 2**attempt)``.
+        Seconds to sleep.
     """
-    ceiling = min(settings.http_backoff_max_s, settings.http_backoff_base_s * 2**attempt)
-    return ceiling * random.uniform(0.5, 1.0)
+    return jittered_backoff(attempt, settings.http_backoff_base_s, settings.http_backoff_max_s)
 
 
 def rate_limited_error(response: httpx.Response, repo: RepoRef, now: float) -> AppError:

@@ -7,9 +7,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
-from app.core.db import require_database_url
+from app.core.db import load_all_tables, require_database_url
 from app.core.errors import AppError
-from app.runs.repository import metadata
+
+metadata = load_all_tables()
 
 config = context.config
 

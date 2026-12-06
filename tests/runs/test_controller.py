@@ -19,6 +19,7 @@ from app.runs.model import RunStatus
 EXPECTED_MOVES = {
     (RunStatus.QUEUED, RunStatus.RUNNING),
     (RunStatus.QUEUED, RunStatus.FAILED),
+    (RunStatus.RUNNING, RunStatus.QUEUED),
     (RunStatus.RUNNING, RunStatus.DONE),
     (RunStatus.RUNNING, RunStatus.FAILED),
 }
@@ -33,7 +34,8 @@ def test_state_machine_allows_exactly_the_expected_moves(current: RunStatus, tar
 def test_allowed_sources() -> None:
     assert allowed_sources(RunStatus.RUNNING) == {RunStatus.QUEUED}
     assert allowed_sources(RunStatus.FAILED) == {RunStatus.QUEUED, RunStatus.RUNNING}
-    assert allowed_sources(RunStatus.QUEUED) == frozenset()
+    assert allowed_sources(RunStatus.QUEUED) == {RunStatus.RUNNING}
+    assert allowed_sources(RunStatus.DONE) == {RunStatus.RUNNING}
 
 
 def test_cursor_round_trip_keeps_microseconds() -> None:

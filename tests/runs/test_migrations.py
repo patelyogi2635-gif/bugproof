@@ -10,9 +10,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.core.db import build_alembic_config, migration_head
+from app.core.db import build_alembic_config, load_all_tables, migration_head
 from app.runs.model import FindingStatus, RunStatus
-from app.runs.repository import metadata
 
 SHA = "a" * 40
 
@@ -31,7 +30,7 @@ async def read_current_revision(url: str) -> str | None:
 
 def diff_models_against_database(connection: Connection) -> list[object]:
     context = MigrationContext.configure(connection, opts={"compare_type": True})
-    return compare_metadata(context, metadata)
+    return compare_metadata(context, load_all_tables())
 
 
 async def read_drift(url: str) -> list[object]:
@@ -57,16 +56,41 @@ def test_models_match_migrated_schema(migrated_database_url: str) -> None:
     assert asyncio.run(read_drift(migrated_database_url)) == []
 
 
+INSERT_WITH_LEASE = text(
+    "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha, status, lease_token, lease_owner, "
+    "lease_expires_at) VALUES (gen_random_uuid(), 'a/b', 'https://github.com/a/b', 'main', :sha, :status, "
+    "CASE WHEN :leased THEN gen_random_uuid() END, CASE WHEN :leased THEN 'w' END, "
+    "CASE WHEN :leased THEN now() END)"
+)
+
+
 @pytest.mark.parametrize("status", list(RunStatus))
 async def test_run_status_check_accepts_every_enum_value(db_engine: AsyncEngine, status: RunStatus) -> None:
     async with db_engine.begin() as conn:
         await conn.execute(
-            text(
-                "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha, status) "
-                "VALUES (gen_random_uuid(), 'a/b', 'https://github.com/a/b', 'main', :sha, :status)"
-            ),
-            {"sha": SHA, "status": status.value},
+            INSERT_WITH_LEASE, {"sha": SHA, "status": status.value, "leased": status == RunStatus.RUNNING}
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "leased"),
+    [(RunStatus.RUNNING, False), (RunStatus.QUEUED, True), (RunStatus.DONE, True), (RunStatus.FAILED, True)],
+)
+async def test_lease_exists_exactly_when_running(db_engine: AsyncEngine, status: RunStatus, leased: bool) -> None:
+    with pytest.raises(IntegrityError):
+        async with db_engine.begin() as conn:
+            await conn.execute(INSERT_WITH_LEASE, {"sha": SHA, "status": status.value, "leased": leased})
+
+
+async def test_repo_maps_checks_reject_bad_values(db_engine: AsyncEngine) -> None:
+    with pytest.raises(IntegrityError):
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO repo_maps (commit_sha, schema_version, config_hash, map_json, size_bytes) "
+                    "VALUES ('XYZ', 1, 'h', '{}', 2)"
+                )
+            )
 
 
 @pytest.mark.parametrize("status", list(FindingStatus))
@@ -92,17 +116,17 @@ async def test_finding_status_check_accepts_every_enum_value(db_engine: AsyncEng
 
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("status", "paused"), ("commit_sha", "XYZ"), ("commit_sha", "A" * 40), ("event_seq", -1)],
+    [("status", "paused"), ("commit_sha", "XYZ"), ("commit_sha", "A" * 40), ("event_seq", -1), ("attempts", -1)],
 )
 async def test_run_checks_reject_bad_values(db_engine: AsyncEngine, column: str, value: object) -> None:
-    values = {"status": "queued", "commit_sha": SHA, "event_seq": 0, column: value}
+    values = {"status": "queued", "commit_sha": SHA, "event_seq": 0, "attempts": 0, column: value}
     with pytest.raises(IntegrityError):
         async with db_engine.begin() as conn:
             await conn.execute(
                 text(
-                    "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha, status, event_seq) "
+                    "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha, status, event_seq, attempts) "
                     "VALUES (gen_random_uuid(), 'a/b', 'https://github.com/a/b', 'main', :commit_sha, :status, "
-                    ":event_seq)"
+                    ":event_seq, :attempts)"
                 ),
                 values,
             )
