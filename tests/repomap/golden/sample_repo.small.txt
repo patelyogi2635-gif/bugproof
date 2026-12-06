@@ -1,4 +1,4 @@
-# Repo map: 3 of 8 Python files, signatures only, most bug-prone first
+# Repo map: 3 shown of 9 found (1 skipped), signatures only, most bug-prone first
 pkg/core.py  [score 0.78 | imported by 1 | complexity 9 | untested | 45 lines]
   defines: BadSignature, Signer, dump_signed
 pkg/utils.py  [score 0.46 | imported by 4 | complexity 3 | 11 lines]

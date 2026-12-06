@@ -916,7 +916,10 @@ def render_repo_map(repo_map: RepoMap, budget: int, settings: Settings) -> Rende
     ratio = settings.repomap_chars_per_token
     order = render_order(repo_map)
     total = len(order)
-    reserved = estimate_tokens(map_header(total, total), ratio) + estimate_tokens(map_footer(total, budget), ratio)
+    skipped = repo_map.stats.skipped_files
+    found = repo_map.stats.parsed_files + skipped
+    header_cost = estimate_tokens(map_header(total, found, skipped), ratio)
+    reserved = header_cost + estimate_tokens(map_footer(total, budget), ratio)
     if reserved > budget:
         return RenderedMap(text="", estimated_tokens=0, budget=budget, included_files=0, omitted_files=total)
     remaining = budget - reserved
@@ -930,7 +933,7 @@ def render_repo_map(repo_map: RepoMap, budget: int, settings: Settings) -> Rende
                 remaining -= cost
                 break
     omitted = total - len(blocks)
-    text = map_header(len(blocks), total) + "".join(blocks) + (map_footer(omitted, budget) if omitted else "")
+    text = map_header(len(blocks), found, skipped) + "".join(blocks) + (map_footer(omitted, budget) if omitted else "")
     return RenderedMap(
         text=text,
         estimated_tokens=estimate_tokens(text, ratio),
@@ -940,17 +943,18 @@ def render_repo_map(repo_map: RepoMap, budget: int, settings: Settings) -> Rende
     )
 
 
-def map_header(included: int, total: int) -> str:
-    """First line of a rendered map.
+def map_header(shown: int, found: int, skipped: int) -> str:
+    """First line of a rendered map, for example ``# Repo map: 8 shown of 9 found (1 skipped), ...``.
 
     Args:
-        included: Files shown.
-        total: Files in the map.
+        shown: Files rendered into the text.
+        found: Python files found in the repository: parsed plus skipped, so the numbers add up.
+        skipped: Files left out of the map by the skip rules (too large, generated, ...).
 
     Returns:
         Header line ending with a newline.
     """
-    return f"# Repo map: {included} of {total} Python files, signatures only, most bug-prone first\n"
+    return f"# Repo map: {shown} shown of {found} found ({skipped} skipped), signatures only, most bug-prone first\n"
 
 
 def map_footer(omitted: int, budget: int) -> str:

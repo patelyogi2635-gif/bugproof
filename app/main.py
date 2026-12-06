@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.core.config import Settings
+from app.core.db import build_engine, migration_head
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
 from app.health.routers import router as health_router
 from app.repos.controller import build_github_client
 from app.repos.routers import router as repo_router
+from app.runs.routers import router as runs_router
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
     app.state.github_client = build_github_client(settings)
     app.state.clone_slots = asyncio.Semaphore(settings.max_concurrent_clones)
+    app.state.migration_head = await asyncio.to_thread(migration_head)
+    app.state.engine = build_engine(settings) if settings.database_url is not None else None
+    if app.state.engine is None:
+        logger.warning("database_not_configured", extra={"hint": "set BUGPROOF_DATABASE_URL"})
     logger.info(
         "startup",
         extra={
@@ -34,13 +40,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "github_token_configured": settings.github_token is not None,
             "workspace_root": str(settings.workspace_root),
             "max_concurrent_clones": settings.max_concurrent_clones,
+            "database_configured": app.state.engine is not None,
+            "db_pool_size": settings.db_pool_size,
+            "db_max_overflow": settings.db_max_overflow,
+            "migration_head": app.state.migration_head,
         },
     )
     try:
         yield
     finally:
         await app.state.github_client.aclose()
-        logger.info("shutdown", extra={"github_client_closed": True})
+        if app.state.engine is not None:
+            await app.state.engine.dispose()
+        logger.info("shutdown", extra={"github_client_closed": True, "db_engine_disposed": True})
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -63,6 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(request_context_middleware, max_request_id_length=settings.request_id_max_length)
     app.include_router(health_router, prefix="/health", tags=["health"])
     app.include_router(repo_router, prefix="/repos", tags=["repos"])
+    app.include_router(runs_router, prefix="/runs", tags=["runs"])
     return app
 
 

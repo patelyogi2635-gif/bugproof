@@ -123,7 +123,9 @@ def test_large_budget_includes_everything_in_full(settings: Settings) -> None:
 
     assert rendered.included_files == 7
     assert rendered.omitted_files == 0
-    assert rendered.text.startswith("# Repo map: 7 of 7 Python files, signatures only, most bug-prone first\n")
+    assert rendered.text.startswith(
+        "# Repo map: 7 shown of 7 found (0 skipped), signatures only, most bug-prone first\n"
+    )
     assert "omitted" not in rendered.text
     assert rendered.text.index("pkg/mod03.py") < rendered.text.index("pkg/mod00.py")
     assert "    def sign(self, value: bytes) -> bytes  L3\n" in rendered.text
@@ -152,7 +154,7 @@ def test_tight_budget_falls_back_to_compact_then_omits(settings: Settings) -> No
     second_full = render_file(repo_map.files[1], repo_map.hotspots[1], True, settings)
     second_compact = render_file(repo_map.files[1], repo_map.hotspots[1], False, settings)
     budget = 999
-    reserved = estimate_tokens(map_header(7, 7), ratio) + estimate_tokens(map_footer(7, budget), ratio)
+    reserved = estimate_tokens(map_header(7, 7, 0), ratio) + estimate_tokens(map_footer(7, budget), ratio)
     budget = reserved + estimate_tokens(first_full, ratio) + estimate_tokens(second_compact, ratio)
     assert estimate_tokens(second_compact, ratio) < estimate_tokens(second_full, ratio)
 
@@ -179,4 +181,22 @@ def test_empty_map_renders_header_only(settings: Settings) -> None:
 
     rendered = render_repo_map(empty, 100, settings)
 
-    assert rendered.text == "# Repo map: 0 of 0 Python files, signatures only, most bug-prone first\n"
+    assert rendered.text == "# Repo map: 0 shown of 0 found (0 skipped), signatures only, most bug-prone first\n"
+
+
+def test_header_counts_skipped_files_as_found(settings: Settings) -> None:
+    repo_map = sample_map()
+    with_skipped = repo_map.model_copy(update={"stats": repo_map.stats.model_copy(update={"skipped_files": 2})})
+
+    rendered = render_repo_map(with_skipped, 100_000, settings)
+
+    assert rendered.text.startswith(
+        "# Repo map: 7 shown of 9 found (2 skipped), signatures only, most bug-prone first\n"
+    )
+
+
+def test_header_keeps_found_total_when_budget_omits_files(settings: Settings) -> None:
+    rendered = render_repo_map(sample_map(), 80, settings)
+
+    assert rendered.omitted_files > 0
+    assert rendered.text.startswith(f"# Repo map: {rendered.included_files} shown of 7 found (0 skipped),")

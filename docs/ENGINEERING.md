@@ -66,6 +66,24 @@ class AppError(Exception):
 - Edge-case files (CRLF, latin-1, NUL bytes, oversized, symlinks, vendored folders) are created in `tmp_path` by tests, never committed: `.gitignore` and `eol=lf` would change them.
 - Dev CLI: `uv run python -m app.repomap <path> [--budget N] [--json]`.
 
+## Database (app/core/db.py, app/runs)
+- SQLAlchemy Core + asyncpg. Tables live in the feature's `repository.py`; query functions take an `AsyncConnection` and return Pydantic models.
+- One engine per process, built in lifespan, `dispose()` on shutdown, injected with `EngineDep`. The app starts without a database; DB routes then return 503 `database_url_not_set`.
+- Transactions: one per controller operation.
+
+```python
+inspection = await inspect_repo(client, body.repo_url, body.ref, settings)
+async with transaction(engine, settings) as conn:
+    await lock_run_key(conn, run_lock_key(full_name, sha))
+    run = await insert_run(conn, ...)
+    await append_event(conn, run.id, EventType.RUN_CREATED, {...})
+```
+
+- Never await network calls inside `transaction()`; the connection stays checked out until the block ends.
+- Write a state change and its event in the same transaction. Change states only with `transition_run` (compare-and-set).
+- Schema changes: write a new migration in `migrations/versions/` by hand, hardcode enum values in it, update the Core table, run `uv run alembic upgrade head`; the drift test fails if the two disagree.
+- Tests that need Postgres use the `db_engine` (or `migrated_database_url`) fixture and are marked `db` automatically. Run `docker compose up -d postgres` and set `BUGPROOF_TEST_DATABASE_URL` to the `bugproof_test` database.
+
 ## Agentic patterns used
 | Concept | Where |
 |---|---|

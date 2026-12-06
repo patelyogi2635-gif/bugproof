@@ -76,7 +76,11 @@ class Settings(BaseSettings):
     db_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1000)
     db_unavailable_retry_after_s: int = Field(default=5, ge=1)
     db_migration_lock_timeout_ms: int = Field(default=5000, ge=100)
+    db_ready_timeout_s: float = Field(default=2.0, gt=0)
     run_dedupe_window_s: int = Field(default=600, ge=0)
+    runs_page_default: int = Field(default=20, ge=1)
+    runs_page_max: int = Field(default=100, ge=1)
+    run_cursor_max_chars: int = Field(default=200, ge=32)
 
     @field_validator("log_level", mode="before")
     @classmethod

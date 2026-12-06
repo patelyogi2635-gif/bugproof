@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -8,7 +9,7 @@ import asyncpg
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi import Depends, Request
-from sqlalchemy import MetaData
+from sqlalchemy import MetaData, text
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -208,6 +209,51 @@ def build_alembic_config(url: str | None = None) -> Config:
     if url is not None:
         config.attributes["database_url"] = url
     return config
+
+
+async def read_schema_revision(conn: AsyncConnection) -> str | None:
+    """Read the migration revision the database is at.
+
+    Args:
+        conn: Open connection.
+
+    Returns:
+        The revision in ``alembic_version``, or None when the database was never migrated.
+    """
+    exists = (await conn.execute(text("SELECT to_regclass('public.alembic_version')"))).scalar_one()
+    if exists is None:
+        return None
+    return (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one_or_none()
+
+
+async def check_ready(engine: AsyncEngine, expected_head: str | None, settings: Settings) -> str | None:
+    """Check that the database answers in time and its schema matches the migrations shipped with this code.
+
+    Args:
+        engine: Shared engine.
+        expected_head: Head revision of the deployed code, from ``migration_head()``.
+        settings: Application settings (``db_ready_timeout_s``).
+
+    Returns:
+        The database's current revision.
+
+    Raises:
+        AppError: DB_UNAVAILABLE when the database cannot be reached within the timeout;
+            SCHEMA_OUTDATED when the revision differs from ``expected_head`` (run ``alembic upgrade head``).
+    """
+    try:
+        async with asyncio.timeout(settings.db_ready_timeout_s):
+            async with transaction(engine, settings) as conn:
+                revision = await read_schema_revision(conn)
+    except TimeoutError as exc:
+        raise db_unavailable(exc, True, settings) from exc
+    if revision != expected_head:
+        raise AppError(
+            ErrorCode.SCHEMA_OUTDATED,
+            "Database schema does not match this version; run the migrations",
+            {"current": revision, "expected": expected_head},
+        )
+    return revision
 
 
 def migration_head() -> str | None:

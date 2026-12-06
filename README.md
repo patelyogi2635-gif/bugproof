@@ -6,10 +6,24 @@ Status: early development. See `docs/PHASES.md`.
 
 ## Run locally (Windows PowerShell)
 
+Needs Docker Desktop for Postgres.
+
 ```powershell
 uv sync
 Copy-Item .env.example .env
+docker compose up -d postgres
+docker compose ps
+uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
 
-Open http://localhost:8000/docs.
+Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.
+
+## Tests
+
+```powershell
+$env:BUGPROOF_TEST_DATABASE_URL = "postgresql+asyncpg://bugproof:bugproof_dev_only@127.0.0.1:5432/bugproof_test"
+uv run pytest -m "not network"
+```
+
+Without Docker, skip the database tests: `uv run pytest -m "not network and not db"`.

@@ -53,6 +53,35 @@ class RunRecord(BaseModel):
     finished_at: datetime | None = None
 
 
+class RunCreate(BaseModel):
+    repo_url: str = Field(min_length=19, max_length=300, examples=["https://github.com/pallets/itsdangerous"])
+    ref: str | None = Field(
+        default=None, max_length=200, description="Branch, tag or commit SHA. Defaults to the default branch."
+    )
+
+
+class RunOut(BaseModel):
+    id: UUID
+    repo_full_name: str
+    repo_url: str
+    ref: str
+    commit_sha: str
+    status: RunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class RunPage(BaseModel):
+    items: list[RunOut]
+    next_cursor: str | None = Field(
+        default=None, description="Pass as `cursor` to get the next page; null on the last page."
+    )
+
+
 class RunEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
