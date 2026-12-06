@@ -13,14 +13,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: checks (ubuntu, with postgres)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bugproof
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: bugproof_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bugproof -d bugproof_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      BUGPROOF_TEST_DATABASE_URL: postgresql+asyncpg://bugproof:ci_only_password@127.0.0.1:5432/bugproof_test
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -39,5 +51,30 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      - name: Run tests
+      - name: Run tests (including database tests)
         run: uv run pytest -m "not network"
+
+  windows:
+    name: checks (windows, no database)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Run tests (service containers only work on Linux runners)
+        run: uv run pytest -m "not network and not db"

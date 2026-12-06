@@ -1,4 +1,4 @@
-# Repo map: 8 of 8 Python files, signatures only, most bug-prone first
+# Repo map: 8 shown of 9 found (1 skipped), signatures only, most bug-prone first
 pkg/core.py  [score 0.78 | imported by 1 | complexity 9 | untested | 45 lines]
   class BadSignature(Exception)  L11
   class Signer  L15

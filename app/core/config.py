@@ -5,6 +5,8 @@ from fastapi import Depends, Request
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+ASYNCPG_URL_PREFIX = "postgresql+asyncpg://"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -64,6 +66,21 @@ class Settings(BaseSettings):
     repomap_weight_fan_in: float = Field(default=0.3, ge=0)
     repomap_weight_untested: float = Field(default=0.2, ge=0)
     repomap_weight_size: float = Field(default=0.1, ge=0)
+    database_url: SecretStr | None = None
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=5, ge=0)
+    db_pool_timeout_s: float = Field(default=5.0, gt=0)
+    db_pool_recycle_s: int = Field(default=1800, ge=60)
+    db_connect_timeout_s: float = Field(default=5.0, gt=0)
+    db_statement_timeout_ms: int = Field(default=10_000, ge=100)
+    db_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1000)
+    db_unavailable_retry_after_s: int = Field(default=5, ge=1)
+    db_migration_lock_timeout_ms: int = Field(default=5000, ge=100)
+    db_ready_timeout_s: float = Field(default=2.0, gt=0)
+    run_dedupe_window_s: int = Field(default=600, ge=0)
+    runs_page_default: int = Field(default=20, ge=1)
+    runs_page_max: int = Field(default=100, ge=1)
+    run_cursor_max_chars: int = Field(default=200, ge=32)
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -77,6 +94,25 @@ class Settings(BaseSettings):
             The value upper-cased when it is a string, otherwise unchanged.
         """
         return value.upper() if isinstance(value, str) else value
+
+    @field_validator("database_url")
+    @classmethod
+    def require_asyncpg_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """Only accept PostgreSQL URLs for the asyncpg driver.
+
+        Args:
+            value: Configured database URL, or None when the database is not configured.
+
+        Returns:
+            The unchanged value.
+
+        Raises:
+            ValueError: When the URL does not start with ``postgresql+asyncpg://``. The URL itself is
+                never put in the message, because it contains the password.
+        """
+        if value is not None and not value.get_secret_value().startswith(ASYNCPG_URL_PREFIX):
+            raise ValueError(f"database_url must start with {ASYNCPG_URL_PREFIX}")
+        return value
 
     @field_validator("workspace_root")
     @classmethod

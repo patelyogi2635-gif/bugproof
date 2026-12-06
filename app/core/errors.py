@@ -36,6 +36,10 @@ class ErrorCode(StrEnum):
     SANDBOX_TIMEOUT = "sandbox_timeout"
     LLM_UNAVAILABLE = "llm_unavailable"
     REPO_MAP_FAILED = "repo_map_failed"
+    RUN_NOT_FOUND = "run_not_found"
+    INVALID_RUN_TRANSITION = "invalid_run_transition"
+    DB_UNAVAILABLE = "db_unavailable"
+    SCHEMA_OUTDATED = "schema_outdated"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -55,6 +59,10 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.SANDBOX_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
     ErrorCode.LLM_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.REPO_MAP_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
+    ErrorCode.RUN_NOT_FOUND: HTTPStatus.NOT_FOUND,
+    ErrorCode.INVALID_RUN_TRANSITION: HTTPStatus.CONFLICT,
+    ErrorCode.DB_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.SCHEMA_OUTDATED: HTTPStatus.SERVICE_UNAVAILABLE,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {
