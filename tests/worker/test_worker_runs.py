@@ -18,6 +18,7 @@ from app.core.errors import AppError, ErrorCode
 from app.repomap.controller import map_repo
 from app.repomap.model import RepoMap
 from app.repomap.repository import get_cached_map
+from app.repos.controller import run_git
 from app.runs.model import EventType, RunEvent, RunRecord, RunStatus
 from app.runs.repository import get_run, insert_run, list_events, runs
 from app.worker.controller import claim_one, run_pipeline, run_worker
@@ -422,3 +423,34 @@ async def test_job_timeout_fails_but_keeps_the_folder_for_the_running_thread(
         return (folder / "repo" / "late.txt").exists()
 
     await wait_until(late_write_landed, limit_s=5)
+
+
+async def test_shutdown_kills_the_git_tree_of_a_cancelled_job(db_engine: AsyncEngine, settings: Settings) -> None:
+    run = await create(db_engine, settings)
+    hasty = settings.model_copy(update={"worker_shutdown_grace_s": 0.1})
+    workspaces: list[Path] = []
+
+    async def slow_git_clone(run: RunRecord, workspace: Path, settings: Settings) -> None:
+        await asyncio.to_thread(workspace.mkdir, parents=True)
+        workspaces.append(workspace)
+        await run_git(["init", "--quiet"], workspace, settings)
+        await run_git(["-c", "alias.slow=!sleep 3; echo late > late.txt", "slow"], workspace, settings)
+
+    stop = asyncio.Event()
+    worker = asyncio.create_task(
+        run_worker(db_engine, hasty, stop, partial(run_pipeline, clone=slow_git_clone), WORKER)
+    )
+
+    async def git_running() -> bool:
+        return bool(workspaces) and (workspaces[0] / ".git").is_dir()
+
+    await wait_until(git_running)
+    await asyncio.sleep(0.5)
+    started = time.monotonic()
+    stop.set()
+    await worker
+
+    assert time.monotonic() - started < 2.0
+    assert (await load(db_engine, settings, run.id)).status == RunStatus.QUEUED
+    await asyncio.sleep(3.5)
+    assert not (workspaces[0] / "late.txt").exists()

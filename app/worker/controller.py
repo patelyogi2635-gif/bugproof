@@ -6,8 +6,9 @@ import re
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -19,17 +20,26 @@ from app.repomap.controller import dump_repo_map, map_config_hash, map_repo
 from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
 from app.repomap.repository import get_cached_map, store_map
 from app.repos.controller import checkout_commit, jittered_backoff, remove_workspace
-from app.runs.model import EventType, RunRecord, RunStatus
+from app.runs.model import TERMINAL_STATUSES, EventType, RunRecord, RunStatus
 from app.runs.repository import (
     append_event,
     claim_next_run,
     complete_run,
     extend_lease,
     fail_run,
+    get_run_statuses,
     lock_expired_runs,
     requeue_run,
 )
-from app.worker.model import JobOutcome, LeaseEnd, OutcomeKind, PipelineResult, PipelineStep
+from app.worker.model import (
+    AttemptFolder,
+    JobOutcome,
+    LeaseEnd,
+    OutcomeKind,
+    PipelineResult,
+    PipelineStep,
+    RunFolder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +51,7 @@ TRANSIENT_CODES = frozenset(
 PERMANENT_CLONE_REASONS = frozenset({"git_missing", "sha_mismatch", "exists", "invalid_repo_name"})
 POLL_JITTER = (0.8, 1.2)
 TOKEN_PREFIX_CHARS = 8
+ATTEMPT_PREFIX = "attempt-"
 WORKER_LOST_MESSAGE = "The worker running this run stopped responding"
 INTERNAL_ERROR_MESSAGE = "Unexpected worker error"
 
@@ -76,9 +87,24 @@ def attempt_dir(settings: Settings, run: RunRecord) -> Path:
     Raises:
         ValueError: When the run holds no lease (a programming error).
     """
+    return settings.workspace_root / str(run.id) / attempt_name(run)
+
+
+def attempt_name(run: RunRecord) -> str:
+    """Folder name of a claimed attempt.
+
+    Args:
+        run: Claimed run.
+
+    Returns:
+        ``attempt-<n>-<first 8 hex characters of the lease token>``.
+
+    Raises:
+        ValueError: When the run holds no lease (a programming error).
+    """
     if run.lease_token is None:
         raise ValueError("attempt_dir needs a claimed run")
-    return settings.workspace_root / str(run.id) / f"attempt-{run.attempts}-{run.lease_token.hex[:TOKEN_PREFIX_CHARS]}"
+    return f"attempt-{run.attempts}-{run.lease_token.hex[:TOKEN_PREFIX_CHARS]}"
 
 
 def clone_url_for(full_name: str) -> str:
@@ -621,6 +647,116 @@ async def sweep_expired(engine: AsyncEngine, settings: Settings) -> int:
     return len(expired)
 
 
+def modified_at(path: Path) -> datetime:
+    """Last modification time of a folder, as an aware UTC datetime.
+
+    Args:
+        path: Folder.
+
+    Returns:
+        ``st_mtime`` in UTC.
+    """
+    return datetime.fromtimestamp(path.stat().st_mtime, UTC)
+
+
+def scan_workspaces(root: Path) -> list[RunFolder]:
+    """List the run folders under the workspace root, with their attempt folders (blocking; call in a thread).
+
+    Only folders named like a run ID are listed: anything else under the root is left alone. Unreadable entries
+    are skipped, so one bad folder never stops the cleanup.
+
+    Args:
+        root: Workspace root.
+
+    Returns:
+        Run folders, each with its attempt folders.
+    """
+    folders: list[RunFolder] = []
+    if not root.is_dir():
+        return folders
+    for entry in sorted(root.iterdir()):
+        try:
+            run_id = UUID(entry.name)
+        except ValueError:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            attempts = [
+                AttemptFolder(name=child.name, path=child, modified_at=modified_at(child))
+                for child in sorted(entry.iterdir())
+                if child.name.startswith(ATTEMPT_PREFIX) and child.is_dir() and not child.is_symlink()
+            ]
+            folders.append(RunFolder(run_id=run_id, path=entry, modified_at=modified_at(entry), attempts=attempts))
+        except OSError as exc:
+            logger.warning("workspace_scan_skipped", extra={"folder": entry.name, "exc_type": type(exc).__name__})
+    return folders
+
+
+def plan_cleanup(
+    folders: list[RunFolder], runs_by_id: dict[UUID, RunRecord], now: datetime, settings: Settings
+) -> list[Path]:
+    """Choose which workspace folders to delete.
+
+    Rules (``ttl`` = ``workspace_ttl_s``): a folder whose run no longer exists goes when it is older than ``ttl``;
+    a finished (done or failed) run's whole folder goes ``ttl`` after the run finished; for a queued or running run
+    only old attempt folders go, never the attempt a running run is using now. Waiting ``ttl`` also covers any
+    thread from a cancelled attempt that may still be finishing.
+
+    Args:
+        folders: Result of ``scan_workspaces``.
+        runs_by_id: Runs of those folders, from the database.
+        now: Current time (UTC).
+        settings: Application settings (``workspace_ttl_s``).
+
+    Returns:
+        Folders to delete.
+    """
+    ttl = timedelta(seconds=settings.workspace_ttl_s)
+    doomed: list[Path] = []
+    for folder in folders:
+        run = runs_by_id.get(folder.run_id)
+        if run is None:
+            if now - folder.modified_at > ttl:
+                doomed.append(folder.path)
+            continue
+        if run.status in TERMINAL_STATUSES:
+            if now - (run.finished_at or run.updated_at) > ttl:
+                doomed.append(folder.path)
+            continue
+        current = attempt_name(run) if run.status == RunStatus.RUNNING else None
+        doomed.extend(
+            attempt.path for attempt in folder.attempts if attempt.name != current and now - attempt.modified_at > ttl
+        )
+    return doomed
+
+
+async def cleanup_workspaces(engine: AsyncEngine, settings: Settings) -> int:
+    """Delete workspace folders that ``plan_cleanup`` picks. Folders live on this host, so each worker cleans its own.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+
+    Returns:
+        Number of folders fully deleted.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    folders = await asyncio.to_thread(scan_workspaces, settings.workspace_root)
+    if not folders:
+        return 0
+    async with transaction(engine, settings) as conn:
+        runs_by_id = await get_run_statuses(conn, [folder.run_id for folder in folders])
+    removed = 0
+    for path in plan_cleanup(folders, runs_by_id, datetime.now(UTC), settings):
+        removed += await remove_workspace(path)
+    if removed:
+        logger.info("workspaces_removed", extra={"count": removed})
+    return removed
+
+
 async def wait_for_wakeup(stop: asyncio.Event, jobs: set[asyncio.Task], wait_s: float) -> None:
     """Sleep until the timeout, a stop request or a finished job (a free slot), whichever comes first.
 
@@ -660,6 +796,7 @@ async def run_worker(
     jobs: set[asyncio.Task] = set()
     abort = asyncio.Event()
     next_sweep = time.monotonic()
+    next_cleanup = time.monotonic()
     while not stop.is_set():
         if time.monotonic() >= next_sweep:
             next_sweep = time.monotonic() + settings.worker_sweep_interval_s
@@ -667,6 +804,12 @@ async def run_worker(
                 await sweep_expired(engine, settings)
             except AppError as exc:
                 logger.warning("sweep_failed", extra={"code": exc.code.value})
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + settings.workspace_cleanup_interval_s
+            try:
+                await cleanup_workspaces(engine, settings)
+            except AppError as exc:
+                logger.warning("workspace_cleanup_failed", extra={"code": exc.code.value})
         claimed = None
         if len(jobs) < settings.worker_max_jobs:
             claimed_at = time.monotonic()

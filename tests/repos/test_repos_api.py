@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -8,7 +7,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from app.core.config import Settings
-from app.repos.routers import get_clone_slots, get_github_client
+from app.repos.routers import get_github_client
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import (
     REPO_PATH,
@@ -23,7 +22,7 @@ from tests.repos.github_fakes import (
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
-    return build_settings(tmp_path, max_concurrent_clones=1, clone_queue_timeout_s=0.05, server_busy_retry_after_s=9)
+    return build_settings(tmp_path)
 
 
 @pytest.fixture
@@ -32,17 +31,9 @@ def routes() -> dict[str, list[httpx.Response]]:
 
 
 @pytest.fixture
-def clone_slots() -> asyncio.Semaphore:
-    return asyncio.Semaphore(1)
-
-
-@pytest.fixture
-async def api(
-    app: FastAPI, client: AsyncClient, settings: Settings, routes: dict, clone_slots: asyncio.Semaphore
-) -> AsyncIterator[AsyncClient]:
+async def api(app: FastAPI, client: AsyncClient, settings: Settings, routes: dict) -> AsyncIterator[AsyncClient]:
     async with fake_github_client(settings, scripted_handler(routes, [])) as github_client:
         app.dependency_overrides[get_github_client] = lambda: github_client
-        app.dependency_overrides[get_clone_slots] = lambda: clone_slots
         yield client
     app.dependency_overrides.clear()
 
@@ -98,12 +89,7 @@ async def test_rate_limit_is_429_with_retry_after_header(api: AsyncClient, route
     assert int(response.headers["retry-after"]) == error["details"]["retry_after_s"] > 0
 
 
-async def test_fetch_when_all_clone_slots_are_busy_is_503(api: AsyncClient, clone_slots: asyncio.Semaphore) -> None:
-    await clone_slots.acquire()
-
+async def test_fetch_endpoint_is_gone(api: AsyncClient) -> None:
     response = await api.post("/repos/fetch", json={"repo_url": REPO_URL})
 
-    error = assert_error_shape(response, 503, "server_busy")
-    assert error["details"] == {"retry_after_s": 9}
-    assert response.headers["retry-after"] == "9"
-    clone_slots.release()
+    assert_error_shape(response, 404, "not_found")

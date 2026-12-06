@@ -1,4 +1,3 @@
-from datetime import datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
@@ -48,15 +47,16 @@ class TreeStats(BaseModel):
     truncated: bool
 
 
+class ResolvedRepo(BaseModel):
+    repo: RepoRef
+    metadata: RepoMetadata
+    ref: str
+    commit_sha: str
+
+
 class RepoInspection(BaseModel):
     metadata: RepoMetadata
     ref: str
     commit_sha: str
     stats: TreeStats
     warnings: list[InspectionWarning] = Field(default_factory=list)
-
-
-class RepoSnapshot(BaseModel):
-    inspection: RepoInspection
-    local_path: str
-    fetched_at: datetime

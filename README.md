@@ -19,6 +19,14 @@ uv run uvicorn app.main:app --reload
 
 Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.
 
+In a second terminal, start the worker that executes runs (clone the pinned commit, build the repo map):
+
+```powershell
+uv run python -m app.worker
+```
+
+Create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, and read the map with `GET /runs/<id>/map`. Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
+
 ## Tests
 
 ```powershell

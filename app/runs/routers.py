@@ -1,13 +1,22 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response, status
+from fastapi import APIRouter, Header, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 
 from app.core.config import SettingsDep
 from app.core.db import EngineDep
 from app.repos.routers import GitHubClientDep
-from app.runs.controller import create_run, get_run_or_404, list_runs
-from app.runs.model import RunCreate, RunOut, RunPage, RunStatus
+from app.runs.controller import (
+    create_run,
+    ensure_stream_capacity,
+    get_run_map,
+    get_run_or_404,
+    list_runs,
+    resolve_start_seq,
+    stream_run_events,
+)
+from app.runs.model import RunCreate, RunMapOut, RunOut, RunPage, RunStatus
 
 router = APIRouter()
 
@@ -49,3 +58,39 @@ async def list_runs_endpoint(
 async def get_run_endpoint(run_id: UUID, engine: EngineDep, settings: SettingsDep) -> RunOut:
     """Get one run."""
     return await get_run_or_404(engine, run_id, settings)
+
+
+@router.get(
+    "/{run_id}/events",
+    response_class=StreamingResponse,
+    responses={status.HTTP_200_OK: {"content": {"text/event-stream": {}}, "description": "Server-Sent Events"}},
+)
+async def stream_run_events_endpoint(
+    run_id: UUID,
+    request: Request,
+    engine: EngineDep,
+    settings: SettingsDep,
+    last_event_id: Annotated[str | None, Header(description="Sent by EventSource on reconnect.")] = None,
+    after: Annotated[int | None, Query(ge=0, description="Start after this event seq (first connection).")] = None,
+) -> StreamingResponse:
+    """Stream a run's progress events (SSE); resumes after `Last-Event-ID` and ends when the run is finished."""
+    start_seq = resolve_start_seq(last_event_id, after)
+    open_streams: set[object] = request.app.state.sse_streams
+    ensure_stream_capacity(open_streams, settings)
+    await get_run_or_404(engine, run_id, settings)
+    return StreamingResponse(
+        stream_run_events(engine, run_id, start_seq, settings, request.is_disconnected, open_streams),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/{run_id}/map", response_model=RunMapOut)
+async def get_run_map_endpoint(
+    run_id: UUID,
+    engine: EngineDep,
+    settings: SettingsDep,
+    budget: Annotated[int | None, Query(description="Token budget for `rendered`; the server caps it.")] = None,
+) -> RunMapOut:
+    """Get the repo map of a finished run, plus a token-budgeted text rendering."""
+    return await get_run_map(engine, run_id, budget, settings)

@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.repomap.model import RepoMap
+
 
 class RunStatus(StrEnum):
     QUEUED = "queued"
@@ -103,3 +105,13 @@ class RunEvent(BaseModel):
     type: EventType
     data: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class RunMapOut(BaseModel):
+    run_id: UUID
+    commit_sha: str
+    schema_version: int
+    budget: int = Field(ge=0)
+    estimated_tokens: int = Field(ge=0)
+    rendered: str = Field(description="Token-budgeted text map, as the agents will see it.")
+    map: RepoMap

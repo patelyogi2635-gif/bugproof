@@ -16,11 +16,11 @@
 
 ## Components
 - API: FastAPI. Validates input, creates runs, streams progress with SSE, serves reports.
-- Worker: ARQ (Redis) process that executes runs; never runs repo code itself.
+- Worker: `python -m app.worker`, claims runs from a Postgres queue (`FOR UPDATE SKIP LOCKED`, leases, heartbeat, fencing, sweeper) and executes them; never runs repo code itself.
 - Sandbox: one Docker container per run, non-root, CPU / memory / pids limits, network off after dependency install, hard timeout, destroyed afterwards.
 - Orchestration: LangGraph state graph with a Postgres checkpointer.
 - Agent tools (whitelist, all scoped to the repo folder): read_file, list_dir, search_code (ripgrep), run_tests, write_file. No general shell. Optionally exposed as an MCP server (FastMCP).
-- Storage: Postgres (runs, findings, events, checkpoints); Redis (queue).
+- Storage: Postgres (runs, which are also the job queue; findings; events; repo map cache; checkpoints).
 - Observability: structured logs with run_id; Langfuse for LLM traces and cost.
 
 ## Security design
@@ -37,7 +37,7 @@
 | LLM routing | LiteLLM | Direct SDKs |
 | Models | Groq free (gpt-oss-120b), OpenRouter `:free`, Gemini free tier | Other free tiers that do not train on data |
 | API | FastAPI + SSE | — |
-| Queue | ARQ (Redis) | Celery, Dramatiq, Postgres-based queue |
+| Queue | Postgres `SKIP LOCKED` queue on the runs table (decision 50) | ARQ (maintenance-only), SAQ, Dramatiq, Celery, Procrastinate |
 | Database | PostgreSQL | MongoDB |
 | Sandbox | Docker SDK for Python | gVisor (runsc), Firecracker, self-hosted E2B |
 | Code understanding | tree-sitter + ripgrep | Qdrant embeddings later |

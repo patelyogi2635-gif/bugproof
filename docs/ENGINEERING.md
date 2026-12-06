@@ -1,7 +1,7 @@
 # Engineering standards
 
 ## Async
-- async for I/O only: GitHub API, LLM calls, Postgres, Redis.
+- async for I/O only: GitHub API, LLM calls, Postgres.
 - Blocking work goes to a thread with `asyncio.to_thread` (subprocess, tree-sitter on large repos, file walks).
 - Bound parallel work:
 
@@ -72,7 +72,7 @@ class AppError(Exception):
 - Transactions: one per controller operation.
 
 ```python
-inspection = await inspect_repo(client, body.repo_url, body.ref, settings)
+resolved = await resolve_repo(client, body.repo_url, body.ref, settings)
 async with transaction(engine, settings) as conn:
     await lock_run_key(conn, run_lock_key(full_name, sha))
     run = await insert_run(conn, ...)
@@ -80,9 +80,23 @@ async with transaction(engine, settings) as conn:
 ```
 
 - Never await network calls inside `transaction()`; the connection stays checked out until the block ends.
-- Write a state change and its event in the same transaction. Change states only with `transition_run` (compare-and-set).
+- Write a state change and its event in the same transaction. Change states only with compare-and-set: the worker's fenced functions (`claim_next_run`, `complete_run`, `fail_run`, `requeue_run`) or `transition_run` for moves outside a lease.
 - Schema changes: write a new migration in `migrations/versions/` by hand, hardcode enum values in it, update the Core table, run `uv run alembic upgrade head`; the drift test fails if the two disagree.
 - Tests that need Postgres use the `db_engine` (or `migrated_database_url`) fixture and are marked `db` automatically. Run `docker compose up -d postgres` and set `BUGPROOF_TEST_DATABASE_URL` to the `bugproof_test` database.
+
+## Worker and queue (app/worker)
+- Run it with `uv run python -m app.worker`; it needs `BUGPROOF_DATABASE_URL` and a migrated database.
+- A run is the job. Claim with `claim_one` (claim + `status_changed` event in one transaction); never move a run to `running` any other way.
+- Every write a job makes passes its `lease_token` (fencing). A `None` result or `LEASE_LOST` means stop and write nothing.
+- Steps must be safe to repeat (at-least-once): new folder per attempt, idempotent stores.
+- Time: lease expiry uses the database clock (`now()`); local deadlines use `time.monotonic()`, never wall-clock time.
+- Blocking work in a job runs through `asyncio.to_thread`; external processes go through `run_git`-style helpers that kill the whole process tree when the task is cancelled. Never leave a thread or process running after a job ends.
+- Tests drive `run_worker` with a fake pipeline (`partial(run_pipeline, clone=..., mapper=...)`) and short leases; a crash is simulated by a claim nobody renews.
+
+## Progress streaming (SSE)
+- `GET /runs/{id}/events`; events are numbered per run (`seq`) and that number is the SSE `id`, so `Last-Event-ID` replay is exact.
+- A stream never holds a database connection between polls. Errors before the first byte use the normal error body; after it, an `event: error` frame.
+- Manual check: `curl.exe -N http://127.0.0.1:8000/runs/<id>/events`.
 
 ## Agentic patterns used
 | Concept | Where |

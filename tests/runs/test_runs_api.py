@@ -24,6 +24,7 @@ from tests.repos.github_fakes import (
     REPO_PATH,
     REPO_URL,
     SHA,
+    TREE_PATH,
     build_settings,
     fake_github_client,
     happy_routes,
@@ -249,3 +250,41 @@ async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> 
     error = assert_error_shape(await api.get("/health/ready"), 503, "schema_outdated")
 
     assert error["details"] == {"current": "0002", "expected": "9999"}
+
+
+async def test_reused_run_skips_the_tree_listing(api: AsyncClient, github_calls: list[httpx.Request]) -> None:
+    first = await api.post("/runs", json={"repo_url": REPO_URL})
+    new_run_paths = [request.url.path for request in github_calls]
+    github_calls.clear()
+
+    second = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert len(new_run_paths) == 3 and TREE_PATH in new_run_paths
+    assert len(github_calls) == 2
+    assert TREE_PATH not in [request.url.path for request in github_calls]
+
+
+async def test_full_queue_refuses_new_runs_with_503(
+    app: FastAPI, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    await seed_runs(db_engine, settings, 2)
+    app.state.settings = settings.model_copy(update={"max_queued_runs": 2, "server_busy_retry_after_s": 7})
+
+    response = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    error = assert_error_shape(response, 503, "server_busy")
+    assert error["details"] == {"retry_after_s": 7}
+    assert response.headers["retry-after"] == "7"
+    assert await count_runs(db_engine) == 2
+
+
+async def test_reuse_still_works_when_the_queue_is_full(
+    app: FastAPI, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    first = (await api.post("/runs", json={"repo_url": REPO_URL})).json()
+    app.state.settings = settings.model_copy(update={"max_queued_runs": 1})
+
+    again = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert again.status_code == 200 and again.json()["id"] == first["id"]

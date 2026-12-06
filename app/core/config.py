@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -44,8 +44,7 @@ class Settings(BaseSettings):
     max_repo_size_mb: int = Field(default=50, gt=0)
     max_files: int = Field(default=3000, gt=0)
     clone_timeout_s: float = Field(default=120.0, gt=0)
-    max_concurrent_clones: int = Field(default=4, gt=0)
-    clone_queue_timeout_s: float = Field(default=10.0, gt=0)
+    git_kill_timeout_s: float = Field(default=5.0, gt=0)
     server_busy_retry_after_s: int = Field(default=10, ge=1)
     git_stderr_max_chars: int = Field(default=500, gt=0)
     workspace_root: Path = Path("workspaces")
@@ -108,6 +107,15 @@ class Settings(BaseSettings):
     worker_db_error_backoff_s: float = Field(default=5.0, gt=0)
     run_job_timeout_s: float = Field(default=600.0, gt=0)
     workspace_ttl_s: int = Field(default=3600, ge=0)
+    workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
+    max_queued_runs: int = Field(default=100, ge=1)
+    sse_poll_interval_s: float = Field(default=1.0, gt=0)
+    sse_keepalive_s: float = Field(default=15.0, gt=0)
+    sse_max_stream_s: float = Field(default=600.0, gt=0)
+    sse_batch_size: int = Field(default=100, ge=1, le=1000)
+    sse_max_streams: int = Field(default=100, ge=1)
+    sse_retry_ms: int = Field(default=2000, ge=100)
+    map_api_max_budget: int = Field(default=16000, ge=0)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
