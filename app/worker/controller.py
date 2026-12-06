@@ -1,0 +1,833 @@
+import asyncio
+import logging
+import os
+import random
+import re
+import socket
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from app.core.config import Settings, heartbeat_interval_s
+from app.core.db import transaction
+from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
+from app.core.logging import run_id_var
+from app.repomap.controller import dump_repo_map, map_config_hash, map_repo
+from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
+from app.repomap.repository import get_cached_map, store_map
+from app.repos.controller import checkout_commit, jittered_backoff, remove_workspace
+from app.runs.model import TERMINAL_STATUSES, EventType, RunRecord, RunStatus
+from app.runs.repository import (
+    append_event,
+    claim_next_run,
+    complete_run,
+    extend_lease,
+    fail_run,
+    get_run_statuses,
+    lock_expired_runs,
+    requeue_run,
+)
+from app.worker.model import (
+    AttemptFolder,
+    JobOutcome,
+    LeaseEnd,
+    OutcomeKind,
+    PipelineResult,
+    PipelineStep,
+    RunFolder,
+)
+
+logger = logging.getLogger(__name__)
+
+GITHUB_CLONE_URL = "https://github.com/{full_name}.git"
+FULL_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+TRANSIENT_CODES = frozenset(
+    {ErrorCode.GITHUB_RATE_LIMITED, ErrorCode.UPSTREAM_FAILED, ErrorCode.DB_UNAVAILABLE, ErrorCode.SERVER_BUSY}
+)
+PERMANENT_CLONE_REASONS = frozenset({"git_missing", "sha_mismatch", "exists", "invalid_repo_name"})
+POLL_JITTER = (0.8, 1.2)
+TOKEN_PREFIX_CHARS = 8
+ATTEMPT_PREFIX = "attempt-"
+WORKER_LOST_MESSAGE = "The worker running this run stopped responding"
+INTERNAL_ERROR_MESSAGE = "Unexpected worker error"
+
+Renewer = Callable[[], Awaitable[bool]]
+Cloner = Callable[[RunRecord, Path, Settings], Awaitable[None]]
+Mapper = Callable[[Path, Settings], Awaitable[RepoMap]]
+Pipeline = Callable[[RunRecord, Path, AsyncEngine, Settings], Awaitable[PipelineResult]]
+
+
+def build_worker_id() -> str:
+    """Name this worker process for leases and logs.
+
+    Returns:
+        ``host:pid:random``, unique even when a process ID is reused.
+    """
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:TOKEN_PREFIX_CHARS]}"
+
+
+def attempt_dir(settings: Settings, run: RunRecord) -> Path:
+    """Folder of one claimed attempt of a run.
+
+    Each claim gets its own folder, so a retry never shares files with a git thread from an earlier attempt that
+    may still be running after its job was cancelled. The lease token suffix keeps the folder unique even when a
+    graceful shutdown gives the attempt number back.
+
+    Args:
+        settings: Application settings (``workspace_root``).
+        run: Claimed run.
+
+    Returns:
+        ``workspace_root/<run_id>/attempt-<n>-<token prefix>``.
+
+    Raises:
+        ValueError: When the run holds no lease (a programming error).
+    """
+    return settings.workspace_root / str(run.id) / attempt_name(run)
+
+
+def attempt_name(run: RunRecord) -> str:
+    """Folder name of a claimed attempt.
+
+    Args:
+        run: Claimed run.
+
+    Returns:
+        ``attempt-<n>-<first 8 hex characters of the lease token>``.
+
+    Raises:
+        ValueError: When the run holds no lease (a programming error).
+    """
+    if run.lease_token is None:
+        raise ValueError("attempt_dir needs a claimed run")
+    return f"attempt-{run.attempts}-{run.lease_token.hex[:TOKEN_PREFIX_CHARS]}"
+
+
+def clone_url_for(full_name: str) -> str:
+    """Build the public HTTPS clone URL from the ``owner/name`` GitHub returned at run creation.
+
+    Args:
+        full_name: ``owner/name``.
+
+    Returns:
+        ``https://github.com/owner/name.git``.
+
+    Raises:
+        AppError: CLONE_FAILED with reason ``invalid_repo_name`` when the stored name is not a GitHub name.
+    """
+    if FULL_NAME_PATTERN.fullmatch(full_name) is None or ".." in full_name:
+        raise AppError(ErrorCode.CLONE_FAILED, "Stored repository name is invalid", {"reason": "invalid_repo_name"})
+    return GITHUB_CLONE_URL.format(full_name=full_name)
+
+
+def is_retryable(error: AppError) -> bool:
+    """Tell whether a failed attempt may succeed when tried again later.
+
+    Args:
+        error: Error that ended the attempt.
+
+    Returns:
+        True for transient failures (rate limits, upstream or database outages, git network trouble).
+    """
+    if error.code == ErrorCode.CLONE_FAILED:
+        return error.details.get("reason") not in PERMANENT_CLONE_REASONS
+    return error.code in TRANSIENT_CODES
+
+
+def read_retry_after(error: AppError) -> float | None:
+    """Read the server-requested wait from an error, if any.
+
+    Args:
+        error: Error that ended the attempt.
+
+    Returns:
+        Seconds, or None when the error carries no usable ``retry_after_s``.
+    """
+    value = error.details.get(RETRY_AFTER_DETAIL)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        return None
+    return float(value)
+
+
+def retry_delay(attempts: int, retry_after_s: float | None, settings: Settings) -> float:
+    """Delay before the next attempt: jittered backoff, but never shorter than what the server asked for.
+
+    Args:
+        attempts: Attempts used so far (1 after the first claim).
+        retry_after_s: Wait requested by the server, if any.
+        settings: Application settings (``worker_retry_*``).
+
+    Returns:
+        Seconds until the run may be claimed again.
+    """
+    backoff = jittered_backoff(max(attempts - 1, 0), settings.worker_retry_base_s, settings.worker_retry_max_delay_s)
+    return max(backoff, retry_after_s or 0.0)
+
+
+def decide_outcome(error: BaseException | None, attempts: int, settings: Settings) -> JobOutcome:
+    """Decide what happens to a run after an attempt ended.
+
+    Args:
+        error: Exception that ended the pipeline, or None on success.
+        attempts: Attempts used so far, including this one.
+        settings: Application settings.
+
+    Returns:
+        COMPLETE on success; RETRY with a delay for a transient error with attempts and delay budget left;
+        FAIL with the error code otherwise. Unexpected exceptions fail as ``internal_error`` with a generic message.
+    """
+    if error is None:
+        return JobOutcome(kind=OutcomeKind.COMPLETE)
+    if not isinstance(error, AppError):
+        return JobOutcome(
+            kind=OutcomeKind.FAIL, error_code=ErrorCode.INTERNAL_ERROR.value, error_message=INTERNAL_ERROR_MESSAGE
+        )
+    failed = JobOutcome(kind=OutcomeKind.FAIL, error_code=error.code.value, error_message=error.message)
+    if not is_retryable(error) or attempts >= settings.worker_max_attempts:
+        return failed
+    delay = retry_delay(attempts, read_retry_after(error), settings)
+    if delay > settings.worker_retry_max_delay_s:
+        return failed
+    return JobOutcome(kind=OutcomeKind.RETRY, delay_s=delay, error_code=error.code.value, error_message=error.message)
+
+
+def no_thread_can_be_running(error: BaseException | None) -> bool:
+    """Tell whether an attempt's folder is safe to delete in the failure path.
+
+    An exception that propagated out of an awaited ``asyncio.to_thread`` means that thread finished. Only a job
+    timeout (or a cancellation) can leave a thread still working in the folder.
+
+    Args:
+        error: Exception that ended the pipeline.
+
+    Returns:
+        True when the error was raised normally, after the step that raised it finished.
+    """
+    return error is not None and not (isinstance(error, AppError) and error.code == ErrorCode.RUN_TIMEOUT)
+
+
+async def keep_lease(renew: Renewer, settings: Settings, last_renewal: float) -> LeaseEnd:
+    """Renew the lease every third of its length until the lease is lost or can no longer be trusted.
+
+    Rules: a renewal that matches no row means the lease belongs to someone else (``LOST``). A database error is
+    retried every ``worker_heartbeat_retry_s``, but if no renewal succeeds before the local deadline
+    (last successful renewal + lease - safety margin, on the monotonic clock) the job must stop itself
+    (``SELF_FENCED``), because the sweeper may already have handed the run to another worker.
+
+    Args:
+        renew: Renews the lease; returns False when fenced out, raises AppError on database errors.
+        settings: Application settings (``worker_lease_s``, ``worker_lease_safety_margin_s``,
+            ``worker_heartbeat_retry_s``).
+        last_renewal: ``time.monotonic()`` taken just before the lease was granted or last renewed.
+
+    Returns:
+        Why the job must stop. Never returns while the lease is healthy; cancel the task to stop it.
+    """
+    interval = heartbeat_interval_s(settings.worker_lease_s)
+    trusted_for = settings.worker_lease_s - settings.worker_lease_safety_margin_s
+    deadline = last_renewal + trusted_for
+    next_try = last_renewal + interval
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            logger.warning("lease_self_fenced", extra={"seconds_without_renewal": round(now - last_renewal, 2)})
+            return LeaseEnd.SELF_FENCED
+        if now < next_try:
+            await asyncio.sleep(min(next_try, deadline) - now)
+            continue
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(max(deadline - started, 0.0)):
+                renewed = await renew()
+        except TimeoutError:
+            next_try = started + settings.worker_heartbeat_retry_s
+            continue
+        except AppError as exc:
+            logger.warning("heartbeat_failed", extra={"code": exc.code.value, "reason": exc.details.get("reason")})
+            next_try = started + settings.worker_heartbeat_retry_s
+            continue
+        if not renewed:
+            logger.warning("lease_lost")
+            return LeaseEnd.LOST
+        last_renewal = started
+        deadline = started + trusted_for
+        next_try = started + interval
+
+
+def make_renewer(engine: AsyncEngine, run: RunRecord, settings: Settings) -> Renewer:
+    """Build the database heartbeat for one claimed run.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+
+    Returns:
+        Async function that extends the lease and returns False when the lease is no longer ours.
+    """
+
+    async def renew() -> bool:
+        async with transaction(engine, settings) as conn:
+            return await extend_lease(conn, run.id, run.lease_token, settings.worker_lease_s) is not None
+
+    return renew
+
+
+async def emit(engine: AsyncEngine, run: RunRecord, settings: Settings, event_type: EventType, data: dict) -> None:
+    """Record a progress event, only while this worker still holds the run's lease.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+        event_type: Kind of event.
+        data: Small JSON payload.
+
+    Raises:
+        AppError: LEASE_LOST when the lease moved on; DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        await append_event(conn, run.id, event_type, data, lease_token=run.lease_token)
+
+
+async def clone_commit(run: RunRecord, workspace: Path, settings: Settings) -> None:
+    """Download the run's pinned commit into a new, empty folder.
+
+    Args:
+        run: Claimed run.
+        workspace: Folder to create; must not exist yet.
+        settings: Application settings.
+
+    Raises:
+        AppError: CLONE_FAILED when the folder already exists, the stored name is invalid or git fails.
+    """
+    try:
+        await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise AppError(
+            ErrorCode.CLONE_FAILED, "Workspace already exists", {"step": "workspace", "reason": "exists"}
+        ) from exc
+    await checkout_commit(clone_url_for(run.repo_full_name), run.commit_sha, workspace, settings)
+
+
+async def load_or_build_map(
+    run: RunRecord, workspace: Path, engine: AsyncEngine, settings: Settings, mapper: Mapper
+) -> PipelineResult:
+    """Reuse the stored map of this commit and configuration, or build and store it.
+
+    Args:
+        run: Claimed run.
+        workspace: Checked-out repository.
+        engine: Shared engine.
+        settings: Application settings.
+        mapper: Builds the map (``map_repo``; replaceable in tests).
+
+    Returns:
+        The cache key of the stored map and whether it came from the cache.
+    """
+    config_hash = map_config_hash(settings)
+    async with transaction(engine, settings) as conn:
+        cached = await get_cached_map(conn, run.commit_sha, REPO_MAP_SCHEMA_VERSION, config_hash)
+    if cached is None:
+        repo_map = await mapper(workspace, settings)
+        async with transaction(engine, settings) as conn:
+            await store_map(conn, run.commit_sha, REPO_MAP_SCHEMA_VERSION, config_hash, dump_repo_map(repo_map))
+    return PipelineResult(
+        map_schema_version=REPO_MAP_SCHEMA_VERSION, map_config_hash=config_hash, map_cached=cached is not None
+    )
+
+
+async def run_pipeline(
+    run: RunRecord,
+    workspace: Path,
+    engine: AsyncEngine,
+    settings: Settings,
+    clone: Cloner = clone_commit,
+    mapper: Mapper = map_repo,
+) -> PipelineResult:
+    """Phase 3b pipeline: clone the pinned commit, then load or build its repo map.
+
+    Args:
+        run: Claimed run.
+        workspace: Fresh folder for this attempt's checkout.
+        engine: Shared engine.
+        settings: Application settings.
+        clone: Clone step (replaceable in tests).
+        mapper: Map builder (replaceable in tests).
+
+    Returns:
+        The repo map cache key for the run.
+
+    Raises:
+        AppError: From any step; LEASE_LOST when the lease moved on between steps.
+    """
+    await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.CLONE.value})
+    await clone(run, workspace, settings)
+    await emit(engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.CLONE.value})
+    await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.MAP.value})
+    result = await load_or_build_map(run, workspace, engine, settings, mapper)
+    await emit(
+        engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.MAP.value, "cached": result.map_cached}
+    )
+    return result
+
+
+async def run_attempt(
+    pipeline: Pipeline, run: RunRecord, workspace: Path, engine: AsyncEngine, settings: Settings
+) -> PipelineResult:
+    """Run the pipeline under the job timeout.
+
+    Args:
+        pipeline: Pipeline to run.
+        run: Claimed run.
+        workspace: Fresh folder for this attempt's checkout.
+        engine: Shared engine.
+        settings: Application settings (``run_job_timeout_s``).
+
+    Returns:
+        The pipeline result.
+
+    Raises:
+        AppError: RUN_TIMEOUT when the job takes longer than ``run_job_timeout_s``; anything the pipeline raises.
+    """
+    scope = asyncio.timeout(settings.run_job_timeout_s)
+    try:
+        async with scope:
+            return await pipeline(run, workspace, engine, settings)
+    except TimeoutError as exc:
+        if not scope.expired():
+            raise
+        raise AppError(
+            ErrorCode.RUN_TIMEOUT,
+            f"Run took longer than {settings.run_job_timeout_s:g}s",
+            {"timeout_s": settings.run_job_timeout_s},
+        ) from exc
+
+
+async def finish_job(
+    engine: AsyncEngine, run: RunRecord, settings: Settings, outcome: JobOutcome, result: PipelineResult | None
+) -> RunRecord | None:
+    """Write the attempt's outcome and its events in one fenced transaction.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+        outcome: What to do with the run.
+        result: Pipeline result, required for COMPLETE.
+
+    Returns:
+        The updated run, or None when the lease was lost (nothing is written then).
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        if outcome.kind == OutcomeKind.COMPLETE and result is not None:
+            record = await complete_run(
+                conn, run.id, run.lease_token, result.map_schema_version, result.map_config_hash
+            )
+            if record is not None:
+                await append_event(
+                    conn,
+                    run.id,
+                    EventType.MAP_READY,
+                    {"schema_version": result.map_schema_version, "cached": result.map_cached},
+                )
+                await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.DONE.value})
+            return record
+        if outcome.kind == OutcomeKind.RETRY:
+            record = await requeue_run(conn, run.id, run.lease_token, outcome.delay_s, count_attempt=True)
+            if record is not None:
+                await append_event(
+                    conn,
+                    run.id,
+                    EventType.RETRY_SCHEDULED,
+                    {"attempt": run.attempts, "delay_s": round(outcome.delay_s, 1), "error_code": outcome.error_code},
+                )
+                await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.QUEUED.value})
+            return record
+        record = await fail_run(
+            conn, run.id, run.lease_token, outcome.error_code or "", outcome.error_message or INTERNAL_ERROR_MESSAGE
+        )
+        if record is not None:
+            await append_event(
+                conn,
+                run.id,
+                EventType.STATUS_CHANGED,
+                {"status": RunStatus.FAILED.value, "error_code": outcome.error_code},
+            )
+        return record
+
+
+async def release_job(engine: AsyncEngine, run: RunRecord, settings: Settings) -> RunRecord | None:
+    """Give a run back to the queue at shutdown, without using up one of its attempts.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+
+    Returns:
+        The queued run, or None when the lease was already lost.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        record = await requeue_run(conn, run.id, run.lease_token, 0, count_attempt=False)
+        if record is not None:
+            await append_event(
+                conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.QUEUED.value, "reason": "worker_shutdown"}
+            )
+        return record
+
+
+async def settle_finished_attempt(
+    engine: AsyncEngine, run: RunRecord, settings: Settings, work: asyncio.Task, workdir: Path
+) -> OutcomeKind | None:
+    """Record the outcome of a pipeline that ran to its end (success or exception).
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+        work: Finished pipeline task.
+        workdir: The attempt's folder.
+
+    Returns:
+        The outcome written, or None when nothing could be written (lease lost or database down).
+    """
+    error = work.exception()
+    if error is not None and not isinstance(error, AppError):
+        logger.error("job_crashed", exc_info=error)
+    if isinstance(error, AppError) and error.code == ErrorCode.LEASE_LOST:
+        logger.warning("lease_lost")
+        return None
+    outcome = decide_outcome(error, run.attempts, settings)
+    try:
+        record = await finish_job(engine, run, settings, outcome, None if error else work.result())
+    except AppError as exc:
+        logger.warning("finish_failed", extra={"code": exc.code.value, "outcome": outcome.kind.value})
+        return None
+    if record is None:
+        logger.warning("lease_lost_at_finish", extra={"outcome": outcome.kind.value})
+        return None
+    if outcome.kind == OutcomeKind.FAIL and no_thread_can_be_running(error):
+        await remove_workspace(workdir)
+    logger.info(
+        "job_finished",
+        extra={"outcome": outcome.kind.value, "error_code": outcome.error_code, "attempt": run.attempts},
+    )
+    return outcome.kind
+
+
+async def execute_job(
+    engine: AsyncEngine,
+    run: RunRecord,
+    settings: Settings,
+    pipeline: Pipeline,
+    abort: asyncio.Event,
+    claimed_at: float,
+) -> OutcomeKind | LeaseEnd | None:
+    """Run one claimed attempt while keeping its lease alive.
+
+    Three things race: the pipeline, the lease keeper and the shutdown abort. If the pipeline ends first its
+    outcome is written (fenced). If the lease ends first the pipeline is cancelled and nothing is written, because
+    the run may already belong to another worker. On abort the pipeline is cancelled and the run is released back
+    to the queue. A cancelled pipeline can leave a git thread running, so its folder is left for TTL cleanup.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+        pipeline: Pipeline to run.
+        abort: Set by the worker when the shutdown grace period is over.
+        claimed_at: ``time.monotonic()`` taken just before the claim transaction started.
+
+    Returns:
+        The outcome written, the reason the lease ended, or None when nothing could be written.
+    """
+    run_id_var.set(str(run.id))
+    workdir = attempt_dir(settings, run)
+    logger.info("job_started", extra={"attempt": run.attempts, "repo": run.repo_full_name})
+    work = asyncio.create_task(run_attempt(pipeline, run, workdir / "repo", engine, settings))
+    lease = asyncio.create_task(keep_lease(make_renewer(engine, run, settings), settings, claimed_at))
+    aborted = asyncio.create_task(abort.wait())
+    await asyncio.wait({work, lease, aborted}, return_when=asyncio.FIRST_COMPLETED)
+    if work.done():
+        lease.cancel()
+        aborted.cancel()
+        await asyncio.gather(lease, aborted, return_exceptions=True)
+        return await settle_finished_attempt(engine, run, settings, work, workdir)
+    work.cancel()
+    await asyncio.gather(work, return_exceptions=True)
+    if lease.done():
+        aborted.cancel()
+        if lease.exception() is not None:
+            logger.error("lease_keeper_crashed", exc_info=lease.exception())
+            return LeaseEnd.SELF_FENCED
+        return lease.result()
+    lease.cancel()
+    await asyncio.gather(lease, return_exceptions=True)
+    try:
+        record = await release_job(engine, run, settings)
+    except AppError as exc:
+        logger.warning("release_failed", extra={"code": exc.code.value})
+        return None
+    logger.info("job_released", extra={"attempt": run.attempts, "released": record is not None})
+    return None
+
+
+async def claim_one(engine: AsyncEngine, settings: Settings, worker_id: str) -> RunRecord | None:
+    """Claim the next due run and record that it started, in one transaction.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+        worker_id: This worker's name.
+
+    Returns:
+        The claimed run, or None when nothing is due.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        run = await claim_next_run(conn, worker_id, settings.worker_lease_s)
+        if run is not None:
+            await append_event(
+                conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.RUNNING.value, "attempt": run.attempts}
+            )
+        return run
+
+
+async def sweep_expired(engine: AsyncEngine, settings: Settings) -> int:
+    """Recover runs whose worker stopped renewing its lease: requeue them with backoff, or fail them when out of
+    attempts.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings (``worker_sweep_batch``, ``worker_max_attempts``).
+
+    Returns:
+        Number of runs recovered.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        expired = await lock_expired_runs(conn, settings.worker_sweep_batch)
+        for run in expired:
+            await append_event(conn, run.id, EventType.LEASE_EXPIRED, {"attempt": run.attempts})
+            if run.attempts < settings.worker_max_attempts:
+                delay = retry_delay(run.attempts, None, settings)
+                await requeue_run(conn, run.id, run.lease_token, delay, count_attempt=True)
+                await append_event(
+                    conn,
+                    run.id,
+                    EventType.RETRY_SCHEDULED,
+                    {"attempt": run.attempts, "delay_s": round(delay, 1), "error_code": ErrorCode.WORKER_LOST.value},
+                )
+                await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.QUEUED.value})
+            else:
+                await fail_run(conn, run.id, run.lease_token, ErrorCode.WORKER_LOST.value, WORKER_LOST_MESSAGE)
+                await append_event(
+                    conn,
+                    run.id,
+                    EventType.STATUS_CHANGED,
+                    {"status": RunStatus.FAILED.value, "error_code": ErrorCode.WORKER_LOST.value},
+                )
+    if expired:
+        logger.warning("leases_recovered", extra={"count": len(expired)})
+    return len(expired)
+
+
+def modified_at(path: Path) -> datetime:
+    """Last modification time of a folder, as an aware UTC datetime.
+
+    Args:
+        path: Folder.
+
+    Returns:
+        ``st_mtime`` in UTC.
+    """
+    return datetime.fromtimestamp(path.stat().st_mtime, UTC)
+
+
+def scan_workspaces(root: Path) -> list[RunFolder]:
+    """List the run folders under the workspace root, with their attempt folders (blocking; call in a thread).
+
+    Only folders named like a run ID are listed: anything else under the root is left alone. Unreadable entries
+    are skipped, so one bad folder never stops the cleanup.
+
+    Args:
+        root: Workspace root.
+
+    Returns:
+        Run folders, each with its attempt folders.
+    """
+    folders: list[RunFolder] = []
+    if not root.is_dir():
+        return folders
+    for entry in sorted(root.iterdir()):
+        try:
+            run_id = UUID(entry.name)
+        except ValueError:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            attempts = [
+                AttemptFolder(name=child.name, path=child, modified_at=modified_at(child))
+                for child in sorted(entry.iterdir())
+                if child.name.startswith(ATTEMPT_PREFIX) and child.is_dir() and not child.is_symlink()
+            ]
+            folders.append(RunFolder(run_id=run_id, path=entry, modified_at=modified_at(entry), attempts=attempts))
+        except OSError as exc:
+            logger.warning("workspace_scan_skipped", extra={"folder": entry.name, "exc_type": type(exc).__name__})
+    return folders
+
+
+def plan_cleanup(
+    folders: list[RunFolder], runs_by_id: dict[UUID, RunRecord], now: datetime, settings: Settings
+) -> list[Path]:
+    """Choose which workspace folders to delete.
+
+    Rules (``ttl`` = ``workspace_ttl_s``): a folder whose run no longer exists goes when it is older than ``ttl``;
+    a finished (done or failed) run's whole folder goes ``ttl`` after the run finished; for a queued or running run
+    only old attempt folders go, never the attempt a running run is using now. Waiting ``ttl`` also covers any
+    thread from a cancelled attempt that may still be finishing.
+
+    Args:
+        folders: Result of ``scan_workspaces``.
+        runs_by_id: Runs of those folders, from the database.
+        now: Current time (UTC).
+        settings: Application settings (``workspace_ttl_s``).
+
+    Returns:
+        Folders to delete.
+    """
+    ttl = timedelta(seconds=settings.workspace_ttl_s)
+    doomed: list[Path] = []
+    for folder in folders:
+        run = runs_by_id.get(folder.run_id)
+        if run is None:
+            if now - folder.modified_at > ttl:
+                doomed.append(folder.path)
+            continue
+        if run.status in TERMINAL_STATUSES:
+            if now - (run.finished_at or run.updated_at) > ttl:
+                doomed.append(folder.path)
+            continue
+        current = attempt_name(run) if run.status == RunStatus.RUNNING else None
+        doomed.extend(
+            attempt.path for attempt in folder.attempts if attempt.name != current and now - attempt.modified_at > ttl
+        )
+    return doomed
+
+
+async def cleanup_workspaces(engine: AsyncEngine, settings: Settings) -> int:
+    """Delete workspace folders that ``plan_cleanup`` picks. Folders live on this host, so each worker cleans its own.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+
+    Returns:
+        Number of folders fully deleted.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    folders = await asyncio.to_thread(scan_workspaces, settings.workspace_root)
+    if not folders:
+        return 0
+    async with transaction(engine, settings) as conn:
+        runs_by_id = await get_run_statuses(conn, [folder.run_id for folder in folders])
+    removed = 0
+    for path in plan_cleanup(folders, runs_by_id, datetime.now(UTC), settings):
+        removed += await remove_workspace(path)
+    if removed:
+        logger.info("workspaces_removed", extra={"count": removed})
+    return removed
+
+
+async def wait_for_wakeup(stop: asyncio.Event, jobs: set[asyncio.Task], wait_s: float) -> None:
+    """Sleep until the timeout, a stop request or a finished job (a free slot), whichever comes first.
+
+    Args:
+        stop: Shutdown request.
+        jobs: Running job tasks.
+        wait_s: Longest wait in seconds.
+    """
+    stopper = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait({stopper, *jobs}, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopper.cancel()
+        await asyncio.gather(stopper, return_exceptions=True)
+
+
+async def run_worker(
+    engine: AsyncEngine,
+    settings: Settings,
+    stop: asyncio.Event,
+    pipeline: Pipeline = run_pipeline,
+    worker_id: str | None = None,
+) -> None:
+    """Main worker loop: claim due runs up to ``worker_max_jobs``, sweep expired leases, shut down gracefully.
+
+    On ``stop``: no more claims; running jobs get ``worker_shutdown_grace_s`` to finish; the rest are cancelled and
+    released back to the queue without using up an attempt.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+        stop: Set to request a graceful shutdown.
+        pipeline: Pipeline each job runs (replaceable in tests).
+        worker_id: Name for leases and logs; generated when omitted.
+    """
+    worker_id = worker_id or build_worker_id()
+    jobs: set[asyncio.Task] = set()
+    abort = asyncio.Event()
+    next_sweep = time.monotonic()
+    next_cleanup = time.monotonic()
+    while not stop.is_set():
+        if time.monotonic() >= next_sweep:
+            next_sweep = time.monotonic() + settings.worker_sweep_interval_s
+            try:
+                await sweep_expired(engine, settings)
+            except AppError as exc:
+                logger.warning("sweep_failed", extra={"code": exc.code.value})
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + settings.workspace_cleanup_interval_s
+            try:
+                await cleanup_workspaces(engine, settings)
+            except AppError as exc:
+                logger.warning("workspace_cleanup_failed", extra={"code": exc.code.value})
+        claimed = None
+        if len(jobs) < settings.worker_max_jobs:
+            claimed_at = time.monotonic()
+            try:
+                claimed = await claim_one(engine, settings, worker_id)
+            except AppError as exc:
+                logger.warning("claim_failed", extra={"code": exc.code.value, "reason": exc.details.get("reason")})
+                await wait_for_wakeup(stop, set(), settings.worker_db_error_backoff_s)
+                continue
+        if claimed is not None:
+            job = asyncio.create_task(execute_job(engine, claimed, settings, pipeline, abort, claimed_at))
+            jobs.add(job)
+            job.add_done_callback(jobs.discard)
+            continue
+        await wait_for_wakeup(stop, jobs, settings.worker_poll_interval_s * random.uniform(*POLL_JITTER))
+    logger.info("worker_stopping", extra={"in_flight": len(jobs), "grace_s": settings.worker_shutdown_grace_s})
+    if jobs:
+        _, pending = await asyncio.wait(set(jobs), timeout=settings.worker_shutdown_grace_s)
+        if pending:
+            abort.set()
+            await asyncio.wait(pending)

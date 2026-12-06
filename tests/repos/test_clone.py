@@ -1,6 +1,8 @@
 import asyncio
 import os
+import stat
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -10,17 +12,23 @@ from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode
 from app.repos import controller
 from app.repos.controller import (
-    acquire_clone_slot,
     build_git_env,
-    clone_repo,
+    checkout_commit,
     inspect_repo,
+    is_within,
+    remove_tree_blocking,
+    remove_workspace,
     resolve_inside_repo,
-    run_git_blocking,
+    retry_writable_handler,
+    run_git,
 )
-from tests.repos.github_fakes import SHA, build_settings, make_inspection
+from tests.repos.github_fakes import SHA, build_settings
 
 REAL_REPO_URL = "https://github.com/pallets/itsdangerous"
 REAL_SHA = "672971d66a2ef9f85151e53283113f33d642dabd"
+CLONE_URL = "https://github.com/a/b.git"
+LATE_FILE = "late.txt"
+SLOW_ALIAS = ["-c", f"alias.slow=!sleep 3; echo late > {LATE_FILE}", "slow"]
 
 
 @pytest.fixture
@@ -29,159 +37,225 @@ def settings(tmp_path: Path) -> Settings:
 
 
 def fake_git(
-    head_sha: str = SHA, fail_step: str | None = None, delay_s: float = 0.0, in_flight: list[int] | None = None
+    head_sha: str = SHA, fail_step: str | None = None
 ) -> Callable[[list[str], Path, Settings], Awaitable[str]]:
     async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
         step = args[0]
-        if in_flight is not None and step == "init":
-            in_flight[0] += 1
-            in_flight[1] = max(in_flight[1], in_flight[0])
-        await asyncio.sleep(delay_s)
         if step == fail_step:
             raise AppError(ErrorCode.CLONE_FAILED, f"git {step} failed", {"step": step, "reason": "exit_code"})
-        if step == "rev-parse":
-            if in_flight is not None:
-                in_flight[0] -= 1
-            return head_sha
-        return ""
+        return head_sha if step == "rev-parse" else ""
 
     return run_git
 
 
-async def test_clone_success_creates_workspace(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
-    monkeypatch.setattr(controller, "run_git", fake_git())
-
-    snapshot = await clone_repo(make_inspection(), settings, asyncio.Semaphore(1), run_id="run-1")
-
-    assert Path(snapshot.local_path) == settings.workspace_root / "run-1" / "repo"
-    assert await asyncio.to_thread(Path(snapshot.local_path).is_dir)
-
-
-async def test_git_failure_removes_workspace(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
-    monkeypatch.setattr(controller, "run_git", fake_git(fail_step="fetch"))
-
-    with pytest.raises(AppError) as caught:
-        await clone_repo(make_inspection(), settings, asyncio.Semaphore(1), run_id="run-1")
-
-    assert caught.value.code is ErrorCode.CLONE_FAILED
-    assert caught.value.details["step"] == "fetch"
-    assert not (settings.workspace_root / "run-1").exists()
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "gitrepo"
+    root.mkdir()
+    subprocess.run(["git", "init", "--quiet"], cwd=root, check=True, capture_output=True)
+    return root
 
 
-async def test_sha_mismatch_fails_and_cleans_up(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+async def no_late_write(folder: Path, wait_s: float = 4.0) -> bool:
+    await asyncio.sleep(wait_s)
+    return not (folder / LATE_FILE).exists()
+
+
+async def test_checkout_runs_the_pinned_steps(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path
+) -> None:
+    steps: list[str] = []
+    inner = fake_git()
+
+    async def recording(args: list[str], cwd: Path, settings: Settings) -> str:
+        steps.append(args[0])
+        return await inner(args, cwd, settings)
+
+    monkeypatch.setattr(controller, "run_git", recording)
+    await checkout_commit(CLONE_URL, SHA, tmp_path, settings)
+    assert steps == ["init", "remote", "fetch", "checkout", "rev-parse"]
+
+
+async def test_sha_mismatch_fails(monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path) -> None:
     monkeypatch.setattr(controller, "run_git", fake_git(head_sha="b" * 40))
-
     with pytest.raises(AppError) as caught:
-        await clone_repo(make_inspection(), settings, asyncio.Semaphore(1), run_id="run-1")
-
-    assert caught.value.details["reason"] == "sha_mismatch"
-    assert not (settings.workspace_root / "run-1").exists()
+        await checkout_commit(CLONE_URL, SHA, tmp_path, settings)
+    assert caught.value.details == {"step": "rev-parse", "reason": "sha_mismatch"}
 
 
-async def test_existing_workspace_is_never_deleted(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
-    monkeypatch.setattr(controller, "run_git", fake_git())
-    existing = settings.workspace_root / "run-1"
-    existing.mkdir(parents=True)
-    (existing / "keep.txt").write_text("other run")
-
-    with pytest.raises(AppError) as caught:
-        await clone_repo(make_inspection(), settings, asyncio.Semaphore(1), run_id="run-1")
-
-    assert caught.value.details == {"step": "workspace", "reason": "exists"}
-    assert (existing / "keep.txt").read_text() == "other run"
-
-
-@pytest.mark.parametrize("run_id", ["../escape", "a/b", "a\\b", "", "x" * 65, "C:"])
-async def test_unsafe_run_id_is_rejected(settings: Settings, run_id: str) -> None:
-    with pytest.raises(AppError) as caught:
-        await clone_repo(make_inspection(), settings, asyncio.Semaphore(1), run_id=run_id)
-
-    assert caught.value.code is ErrorCode.VALIDATION_ERROR
-
-
-async def test_concurrent_clones_respect_the_limit(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
-    in_flight = [0, 0]
-    monkeypatch.setattr(controller, "run_git", fake_git(delay_s=0.01, in_flight=in_flight))
-    slots = asyncio.Semaphore(2)
-
-    snapshots = await asyncio.gather(*(clone_repo(make_inspection(), settings, slots) for _ in range(6)))
-
-    assert in_flight[1] == 2
-    assert len({snapshot.local_path for snapshot in snapshots}) == 6
-
-
-async def test_failed_clone_releases_its_slot(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
-    slots = asyncio.Semaphore(1)
+async def test_git_failure_propagates(monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path) -> None:
     monkeypatch.setattr(controller, "run_git", fake_git(fail_step="fetch"))
-    with pytest.raises(AppError):
-        await clone_repo(make_inspection(), settings, slots)
-
-    monkeypatch.setattr(controller, "run_git", fake_git())
-    await clone_repo(make_inspection(), settings, slots)
-
-    assert not slots.locked()
-
-
-async def test_full_slots_raise_server_busy_after_bounded_wait(tmp_path: Path) -> None:
-    settings = build_settings(tmp_path, clone_queue_timeout_s=0.05, server_busy_retry_after_s=7)
-    slots = asyncio.Semaphore(1)
-    await slots.acquire()
-
-    started = asyncio.get_running_loop().time()
     with pytest.raises(AppError) as caught:
-        async with acquire_clone_slot(slots, settings):
-            pass
-    waited = asyncio.get_running_loop().time() - started
-
-    assert caught.value.code is ErrorCode.SERVER_BUSY
-    assert caught.value.details == {"retry_after_s": 7}
-    assert 0.04 <= waited < 1.0
-    slots.release()
-    assert not slots.locked()
+        await checkout_commit(CLONE_URL, SHA, tmp_path, settings)
+    assert caught.value.details["step"] == "fetch"
 
 
-async def test_waiting_clone_gets_slot_when_one_frees_up(tmp_path: Path) -> None:
-    settings = build_settings(tmp_path, clone_queue_timeout_s=2.0)
-    slots = asyncio.Semaphore(1)
-    await slots.acquire()
-    asyncio.get_running_loop().call_later(0.02, slots.release)
-
-    async with acquire_clone_slot(slots, settings):
-        assert slots.locked()
-
-    assert not slots.locked()
-
-
-def test_git_timeout_becomes_clone_failed(monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path) -> None:
-    def raise_timeout(*args: object, **kwargs: object) -> None:
-        raise subprocess.TimeoutExpired(cmd="git", timeout=1)
-
-    monkeypatch.setattr(controller.subprocess, "run", raise_timeout)
-
-    with pytest.raises(AppError) as caught:
-        run_git_blocking(["fetch"], tmp_path, settings)
-
-    assert caught.value.details == {"step": "fetch", "reason": "timeout"}
-
-
-def test_missing_git_becomes_clone_failed(monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path) -> None:
+async def test_missing_git_becomes_clone_failed(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path
+) -> None:
     def raise_missing(*args: object, **kwargs: object) -> None:
         raise FileNotFoundError("git")
 
-    monkeypatch.setattr(controller.subprocess, "run", raise_missing)
-
+    monkeypatch.setattr(controller.subprocess, "Popen", raise_missing)
     with pytest.raises(AppError) as caught:
-        run_git_blocking(["init"], tmp_path, settings)
-
+        await run_git(["init"], tmp_path, settings)
     assert caught.value.details == {"step": "init", "reason": "git_missing"}
 
 
-def test_git_error_exit_hides_stderr_from_client(settings: Settings, tmp_path: Path) -> None:
+async def test_git_error_exit_hides_stderr_from_client(settings: Settings, tmp_path: Path) -> None:
     with pytest.raises(AppError) as caught:
-        run_git_blocking(["rev-parse", "HEAD"], tmp_path, settings)
-
+        await run_git(["rev-parse", "HEAD"], tmp_path, settings)
     assert caught.value.details["reason"] == "exit_code"
     assert "fatal" not in caught.value.message
+
+
+async def test_git_output_is_returned(settings: Settings, git_repo: Path) -> None:
+    assert await run_git(["rev-parse", "--is-inside-work-tree"], git_repo, settings) == "true"
+
+
+async def test_cancelled_git_kills_its_whole_process_tree(settings: Settings, git_repo: Path) -> None:
+    task = asyncio.create_task(run_git(SLOW_ALIAS, git_repo, settings))
+    await asyncio.sleep(0.8)
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - started < 1.5
+    assert await no_late_write(git_repo)
+
+
+async def test_git_timeout_kills_its_whole_process_tree(tmp_path: Path, git_repo: Path) -> None:
+    quick = build_settings(tmp_path, clone_timeout_s=0.8)
+    started = time.monotonic()
+    with pytest.raises(AppError) as caught:
+        await run_git(SLOW_ALIAS, git_repo, quick)
+    assert caught.value.details == {"step": "-c", "reason": "timeout"}
+    assert time.monotonic() - started < 2.5
+    assert await no_late_write(git_repo)
+
+
+async def test_job_timeout_around_git_kills_the_tree(settings: Settings, git_repo: Path) -> None:
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.8):
+            await run_git(SLOW_ALIAS, git_repo, settings)
+    assert time.monotonic() - started < 2.0
+    assert await no_late_write(git_repo)
+
+
+@pytest.fixture
+def chmod_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real_chmod = os.chmod
+
+    def recording(path: str, mode: int, *args: object, **kwargs: object) -> None:
+        calls.append(os.path.abspath(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", recording)
+    return calls
+
+
+@pytest.fixture
+def nested_root(tmp_path: Path) -> Path:
+    root = tmp_path / "parent" / "ws"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "file.txt").write_text("x")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected"),
+    [("ws", True), ("ws/sub/file.txt", True), ("ws/./sub", True), (".", False), ("ws2", False), ("ws/../x", False)],
+)
+def test_is_within(tmp_path: Path, relative: str, expected: bool) -> None:
+    assert is_within(str(tmp_path / relative), str(tmp_path / "ws")) is expected
+
+
+def test_remove_tree_clears_read_only_files(tmp_path: Path, chmod_calls: list[str]) -> None:
+    root = tmp_path / "ws"
+    (root / ".git" / "objects" / "pack").mkdir(parents=True)
+    pack = root / ".git" / "objects" / "pack" / "pack-1.pack"
+    pack.write_bytes(b"x")
+    os.chmod(pack, stat.S_IREAD)
+    os.chmod(root / ".git" / "objects" / "pack", stat.S_IREAD | stat.S_IEXEC)
+    chmod_calls.clear()
+
+    assert remove_tree_blocking(root) == []
+    assert not root.exists()
+    assert all(is_within(path, str(root)) for path in chmod_calls)
+
+
+def test_failed_root_delete_never_touches_the_root_parent(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    handler = retry_writable_handler(str(nested_root), left)
+
+    handler(os.rmdir, str(nested_root), PermissionError("refused"))
+
+    assert left == [str(nested_root)]
+    assert os.path.abspath(nested_root.parent) not in chmod_calls
+    assert chmod_calls == [os.path.abspath(nested_root)]
+
+
+def test_failed_child_delete_changes_only_entries_inside_the_root(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    target = nested_root / "sub" / "file.txt"
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(target), PermissionError("refused"))
+
+    assert left == [] and not target.exists()
+    assert chmod_calls == [os.path.abspath(target.parent), os.path.abspath(target)]
+
+
+def test_path_outside_the_root_is_never_changed(nested_root: Path, tmp_path: Path, chmod_calls: list[str]) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me")
+    left: list[str] = []
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(outside), PermissionError("refused"))
+
+    assert left == [str(outside)]
+    assert chmod_calls == []
+    assert outside.read_text() == "keep me"
+
+
+def test_symlink_inside_the_root_is_not_followed(nested_root: Path, tmp_path: Path, chmod_calls: list[str]) -> None:
+    target = tmp_path / "secret.txt"
+    target.write_text("secret")
+    link = nested_root / "link.txt"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this OS user cannot create symlinks")
+    left: list[str] = []
+
+    retry_writable_handler(str(nested_root), left)(os.unlink, str(link), PermissionError("refused"))
+
+    assert os.path.abspath(target) not in chmod_calls
+    assert os.path.abspath(link) not in chmod_calls
+    assert target.read_text() == "secret"
+
+
+def test_non_delete_failures_are_recorded_not_retried(nested_root: Path, chmod_calls: list[str]) -> None:
+    left: list[str] = []
+    handler = retry_writable_handler(str(nested_root), left)
+
+    handler(os.open, str(nested_root / "sub"), PermissionError("refused"))
+    handler(os.scandir, str(nested_root / "sub"), PermissionError("refused"))
+
+    assert left == [str(nested_root / "sub")] * 2
+    assert chmod_calls == []
+
+
+def test_remove_tree_of_missing_folder_is_fine(tmp_path: Path) -> None:
+    assert remove_tree_blocking(tmp_path / "missing") == []
+
+
+async def test_remove_workspace_reports_success(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    (root / "a").mkdir(parents=True)
+    assert await remove_workspace(root) is True
+    assert not root.exists()
 
 
 def test_git_env_hides_bugproof_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,7 +335,7 @@ def test_symlink_pointing_outside_is_refused(repo_root: Path, tmp_path: Path) ->
 
 @pytest.mark.network
 @pytest.mark.timeout(300)
-async def test_real_inspect_and_clone_pins_exact_commit(tmp_path: Path) -> None:
+async def test_real_inspect_and_checkout_pins_exact_commit(tmp_path: Path) -> None:
     settings = build_settings(tmp_path, http_backoff_base_s=0.5)
     async with controller.build_github_client(settings) as client:
         try:
@@ -271,11 +345,11 @@ async def test_real_inspect_and_clone_pins_exact_commit(tmp_path: Path) -> None:
                 pytest.skip("GitHub rate limit reached; set BUGPROOF_GITHUB_TOKEN or retry later")
             raise
 
-    snapshot = await clone_repo(inspection, settings, asyncio.Semaphore(1))
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    await checkout_commit(inspection.metadata.clone_url, inspection.commit_sha, repo_root, settings)
 
-    repo_root = Path(snapshot.local_path)
     assert inspection.commit_sha == REAL_SHA
     assert (repo_root / ".git").is_dir()
     assert resolve_inside_repo(repo_root, "pyproject.toml").is_file()
-    head = run_git_blocking(["rev-parse", "HEAD"], repo_root, settings)
-    assert head == REAL_SHA
+    assert await run_git(["rev-parse", "HEAD"], repo_root, settings) == REAL_SHA

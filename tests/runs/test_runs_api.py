@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -18,12 +19,14 @@ from app.repos.routers import get_github_client
 from app.runs.controller import transition_run
 from app.runs.model import RunStatus
 from app.runs.repository import insert_run, list_events, runs
+from tests.conftest import TEST_DATABASE_URL_ENV
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import (
     FULL_NAME,
     REPO_PATH,
     REPO_URL,
     SHA,
+    TREE_PATH,
     build_settings,
     fake_github_client,
     happy_routes,
@@ -34,6 +37,21 @@ from tests.repos.github_fakes import (
 @pytest.fixture
 def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
     return build_settings(tmp_path, database_url=migrated_database_url)
+
+
+STRAY_DEDUPE_ENV = "BUGPROOF_RUN_DEDUPE_WINDOW_S"
+
+
+@pytest.fixture(scope="module")
+def stray_dedupe_window() -> Iterator[None]:
+    """Put ``BUGPROOF_RUN_DEDUPE_WINDOW_S=0`` in the process environment the way a developer's shell would.
+
+    Module scope on purpose: pytest sets it up before the per-test autouse isolation runs, so the test sees what
+    the isolation leaves behind, not a variable that was never there.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(STRAY_DEDUPE_ENV, "0")
+        yield
 
 
 @pytest.fixture
@@ -208,13 +226,13 @@ async def test_list_rejects_bad_parameters(api: AsyncClient, params: dict) -> No
 async def test_transition_path_records_events(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run_id = UUID((await api.post("/runs", json={"repo_url": REPO_URL})).json()["id"])
 
-    await transition_run(db_engine, run_id, RunStatus.RUNNING, settings)
-    done = await transition_run(db_engine, run_id, RunStatus.DONE, settings)
+    failed = await transition_run(db_engine, run_id, RunStatus.FAILED, settings, "cancelled", "Cancelled")
 
-    assert done.status == RunStatus.DONE and done.started_at and done.finished_at
+    assert failed.status == RunStatus.FAILED and failed.finished_at
     async with transaction(db_engine, settings) as conn:
-        events = await list_events(conn, done.id, 0, 10)
-    assert [(event.seq, event.data.get("status")) for event in events] == [(1, None), (2, "running"), (3, "done")]
+        events = await list_events(conn, failed.id, 0, 10)
+    assert [(event.seq, event.data.get("status")) for event in events] == [(1, None), (2, "failed")]
+    assert events[1].data["error_code"] == "cancelled"
 
 
 async def test_invalid_transition_is_409_and_unknown_run_is_404(
@@ -224,20 +242,23 @@ async def test_invalid_transition_is_409_and_unknown_run_is_404(
     await transition_run(db_engine, run_id, RunStatus.FAILED, settings)
 
     with pytest.raises(AppError) as invalid:
-        await transition_run(db_engine, run_id, RunStatus.RUNNING, settings)
+        await transition_run(db_engine, run_id, RunStatus.DONE, settings)
     with pytest.raises(AppError) as missing:
+        await transition_run(db_engine, uuid4(), RunStatus.FAILED, settings)
+    with pytest.raises(AppError) as start:
         await transition_run(db_engine, uuid4(), RunStatus.RUNNING, settings)
 
     assert invalid.value.code == ErrorCode.INVALID_RUN_TRANSITION
     assert invalid.value.details["from"] == "failed"
     assert missing.value.code == ErrorCode.RUN_NOT_FOUND
+    assert start.value.code == ErrorCode.INVALID_RUN_TRANSITION
 
 
 async def test_ready_when_schema_is_at_head(api: AsyncClient) -> None:
     response = await api.get("/health/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": "0001"}}
+    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": "0002"}}
 
 
 async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> None:
@@ -245,4 +266,57 @@ async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> 
 
     error = assert_error_shape(await api.get("/health/ready"), 503, "schema_outdated")
 
-    assert error["details"] == {"current": "0001", "expected": "9999"}
+    assert error["details"] == {"current": "0002", "expected": "9999"}
+
+
+async def test_reused_run_skips_the_tree_listing(api: AsyncClient, github_calls: list[httpx.Request]) -> None:
+    first = await api.post("/runs", json={"repo_url": REPO_URL})
+    new_run_paths = [request.url.path for request in github_calls]
+    github_calls.clear()
+
+    second = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert len(new_run_paths) == 3 and TREE_PATH in new_run_paths
+    assert len(github_calls) == 2
+    assert TREE_PATH not in [request.url.path for request in github_calls]
+
+
+async def test_full_queue_refuses_new_runs_with_503(
+    app: FastAPI, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    await seed_runs(db_engine, settings, 2)
+    app.state.settings = settings.model_copy(update={"max_queued_runs": 2, "server_busy_retry_after_s": 7})
+
+    response = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    error = assert_error_shape(response, 503, "server_busy")
+    assert error["details"] == {"retry_after_s": 7}
+    assert response.headers["retry-after"] == "7"
+    assert await count_runs(db_engine) == 2
+
+
+async def test_reuse_still_works_when_the_queue_is_full(
+    app: FastAPI, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    first = (await api.post("/runs", json={"repo_url": REPO_URL})).json()
+    app.state.settings = settings.model_copy(update={"max_queued_runs": 1})
+
+    again = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert again.status_code == 200 and again.json()["id"] == first["id"]
+
+
+async def test_stray_dedupe_window_in_the_shell_does_not_disable_reuse(
+    stray_dedupe_window: None, api: AsyncClient, db_engine: AsyncEngine, settings: Settings
+) -> None:
+    assert STRAY_DEDUPE_ENV not in os.environ
+    assert TEST_DATABASE_URL_ENV in os.environ
+    assert settings.run_dedupe_window_s == Settings.model_fields["run_dedupe_window_s"].default > 0
+
+    first = await api.post("/runs", json={"repo_url": REPO_URL})
+    second = await api.post("/runs", json={"repo_url": REPO_URL})
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json()["id"] == first.json()["id"]
+    assert await count_runs(db_engine) == 1

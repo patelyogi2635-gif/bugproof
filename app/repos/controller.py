@@ -1,23 +1,26 @@
 import asyncio
+import ctypes
 import logging
 import os
 import random
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import time
-import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from collections.abc import Callable
+from ctypes import wintypes
+from functools import cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from app.core.config import Settings
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
-from app.repos.model import InspectionWarning, RepoInspection, RepoMetadata, RepoRef, RepoSnapshot, TreeStats
+from app.repos.model import InspectionWarning, RepoInspection, RepoMetadata, RepoRef, ResolvedRepo, TreeStats
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +34,6 @@ GITHUB_URL_PATTERN = re.compile(
 )
 REF_PATTERN = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
-RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 GIT_SHORT_NAME_PATTERN = re.compile(r"git~\d+")
 DEPENDENCY_FILES = {"requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "poetry.lock", "uv.lock"}
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -44,6 +46,9 @@ GIT_ENV = {
 }
 GIT_SAFE_CONFIG = ["-c", "core.symlinks=false", "-c", "protocol.file.allow=never", "-c", "core.autocrlf=false"]
 HIDDEN_ENV_PREFIX = "BUGPROOF_"
+PROCESS_SET_QUOTA = 0x0100
+PROCESS_TERMINATE = 0x0001
+DELETE_FUNCTIONS = (os.unlink, os.remove, os.rmdir)
 
 
 def is_valid_ref(ref: str) -> bool:
@@ -166,18 +171,32 @@ def parse_retry_after(response: httpx.Response) -> float | None:
     return seconds if seconds >= 0 else None
 
 
-def backoff_delay(attempt: int, settings: Settings) -> float:
+def jittered_backoff(attempt: int, base_s: float, max_s: float) -> float:
     """Exponential backoff with jitter, so many clients do not retry at the same moment.
+
+    Args:
+        attempt: Zero-based attempt number that just failed.
+        base_s: Delay ceiling for the first retry.
+        max_s: Largest delay ceiling.
+
+    Returns:
+        Seconds to wait, between half and all of ``min(max_s, base_s * 2**attempt)``.
+    """
+    ceiling = min(max_s, base_s * 2**attempt)
+    return ceiling * random.uniform(0.5, 1.0)
+
+
+def backoff_delay(attempt: int, settings: Settings) -> float:
+    """Backoff between GitHub API retries (``http_backoff_*`` settings).
 
     Args:
         attempt: Zero-based attempt number that just failed.
         settings: Application settings.
 
     Returns:
-        Seconds to sleep, between half and all of ``min(max, base * 2**attempt)``.
+        Seconds to sleep.
     """
-    ceiling = min(settings.http_backoff_max_s, settings.http_backoff_base_s * 2**attempt)
-    return ceiling * random.uniform(0.5, 1.0)
+    return jittered_backoff(attempt, settings.http_backoff_base_s, settings.http_backoff_max_s)
 
 
 def rate_limited_error(response: httpx.Response, repo: RepoRef, now: float) -> AppError:
@@ -484,6 +503,60 @@ def collect_warnings(metadata: RepoMetadata, stats: TreeStats) -> list[Inspectio
     return warnings
 
 
+async def resolve_repo(client: httpx.AsyncClient, repo_url: str, ref: str | None, settings: Settings) -> ResolvedRepo:
+    """Validate a repository URL and pin the ref to a commit: two cheap GitHub calls (metadata, ref to SHA).
+
+    Args:
+        client: Shared GitHub API client.
+        repo_url: GitHub repository URL from the user.
+        ref: Optional branch, tag or commit SHA.
+        settings: Application settings.
+
+    Returns:
+        ResolvedRepo with metadata, the chosen ref and the pinned commit SHA.
+
+    Raises:
+        AppError: When the URL is invalid, the repository is unavailable or GitHub fails.
+    """
+    repo = parse_repo_url(repo_url, ref)
+    metadata = await fetch_repo_metadata(client, repo, settings)
+    chosen_ref = repo.ref or metadata.default_branch
+    commit_sha = await resolve_commit_sha(client, repo, chosen_ref, settings)
+    return ResolvedRepo(repo=repo, metadata=metadata, ref=chosen_ref, commit_sha=commit_sha)
+
+
+async def check_repo_tree(client: httpx.AsyncClient, resolved: ResolvedRepo, settings: Settings) -> RepoInspection:
+    """List the pinned commit's files (one recursive tree call, the heaviest) and enforce the size limits.
+
+    Args:
+        client: Shared GitHub API client.
+        resolved: Result of ``resolve_repo``.
+        settings: Application settings.
+
+    Returns:
+        RepoInspection with file statistics and warnings.
+
+    Raises:
+        AppError: REPO_LIMIT_EXCEEDED when a limit is broken; GitHub errors.
+    """
+    stats = await fetch_tree_stats(client, resolved.repo, resolved.commit_sha, settings)
+    enforce_limits(resolved.metadata, stats, settings)
+    warnings = collect_warnings(resolved.metadata, stats)
+    logger.info(
+        "repo_inspected",
+        extra={
+            "repo": resolved.metadata.full_name,
+            "ref": resolved.ref,
+            "sha": resolved.commit_sha[:12],
+            "files": stats.total_files,
+            "warnings": [warning.value for warning in warnings],
+        },
+    )
+    return RepoInspection(
+        metadata=resolved.metadata, ref=resolved.ref, commit_sha=resolved.commit_sha, stats=stats, warnings=warnings
+    )
+
+
 async def inspect_repo(client: httpx.AsyncClient, repo_url: str, ref: str | None, settings: Settings) -> RepoInspection:
     """Validate a repository URL and inspect it through the GitHub API without cloning.
 
@@ -499,24 +572,7 @@ async def inspect_repo(client: httpx.AsyncClient, repo_url: str, ref: str | None
     Raises:
         AppError: When the URL is invalid, the repository is unavailable, GitHub fails or a limit is broken.
     """
-    repo = parse_repo_url(repo_url, ref)
-    metadata = await fetch_repo_metadata(client, repo, settings)
-    chosen_ref = repo.ref or metadata.default_branch
-    commit_sha = await resolve_commit_sha(client, repo, chosen_ref, settings)
-    stats = await fetch_tree_stats(client, repo, commit_sha, settings)
-    enforce_limits(metadata, stats, settings)
-    warnings = collect_warnings(metadata, stats)
-    logger.info(
-        "repo_inspected",
-        extra={
-            "repo": metadata.full_name,
-            "ref": chosen_ref,
-            "sha": commit_sha[:12],
-            "files": stats.total_files,
-            "warnings": [warning.value for warning in warnings],
-        },
-    )
-    return RepoInspection(metadata=metadata, ref=chosen_ref, commit_sha=commit_sha, stats=stats, warnings=warnings)
+    return await check_repo_tree(client, await resolve_repo(client, repo_url, ref, settings), settings)
 
 
 def build_git_env() -> dict[str, str]:
@@ -529,54 +585,184 @@ def build_git_env() -> dict[str, str]:
     return {**inherited, **GIT_ENV}
 
 
-def run_git_blocking(args: list[str], cwd: Path, settings: Settings) -> str:
-    """Run one git command without a shell, with a timeout and no interactive prompts.
+def git_process_options() -> dict[str, Any]:
+    """Start git in its own process group, so git and every helper it spawns can be killed together.
+
+    Returns:
+        ``creationflags=CREATE_NEW_PROCESS_GROUP`` on Windows, ``start_new_session=True`` elsewhere.
+    """
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+@cache
+def windows_kernel32() -> Any:
+    """Load kernel32 with exact handle types, so 64-bit handles are not truncated to 32-bit ints.
+
+    Returns:
+        The kernel32 library with the Job Object functions typed.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def create_kill_group(pid: int) -> int | None:
+    """On Windows, put a new process into its own Job Object.
+
+    Every process it starts later joins the same job, whatever its parent PID says (MSYS tools such as ``sh``
+    and ``sleep`` break the parent chain that ``taskkill /T`` follows), so ``TerminateJobObject`` kills them all.
+
+    Args:
+        pid: Process ID of the new git process.
+
+    Returns:
+        The job handle, or None on other systems or when the job could not be set up (``taskkill`` is used then).
+    """
+    if os.name != "nt":
+        return None
+    kernel32 = windows_kernel32()
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    process = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+    assigned = bool(process) and bool(kernel32.AssignProcessToJobObject(job, process))
+    if process:
+        kernel32.CloseHandle(process)
+    if not assigned:
+        kernel32.CloseHandle(job)
+        logger.warning("job_object_unavailable", extra={"pid": pid, "error": ctypes.get_last_error()})
+        return None
+    return job
+
+
+def close_kill_group(job: int | None) -> None:
+    """Release a Job Object handle; processes still in the job keep running.
+
+    Args:
+        job: Handle from ``create_kill_group``, or None.
+    """
+    if job is not None:
+        windows_kernel32().CloseHandle(job)
+
+
+def start_git(args: list[str], cwd: Path, settings: Settings) -> tuple[subprocess.Popen[bytes], int | None]:
+    """Launch one git command without a shell and without interactive prompts, in a group that can be killed whole.
 
     Args:
         args: Git arguments, without the leading "git".
         cwd: Working directory.
+        settings: Application settings.
+
+    Returns:
+        The running process and its Windows Job Object handle (None elsewhere).
+
+    Raises:
+        AppError: CLONE_FAILED with reason ``git_missing`` when git is not installed.
+    """
+    try:
+        process = subprocess.Popen(
+            ["git", *GIT_SAFE_CONFIG, *args],
+            cwd=cwd,
+            env=build_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **git_process_options(),
+        )
+    except FileNotFoundError as exc:
+        raise AppError(
+            ErrorCode.CLONE_FAILED, "git is not installed on the server", {"step": args[0], "reason": "git_missing"}
+        ) from exc
+    return process, create_kill_group(process.pid)
+
+
+def kill_process_tree(process: subprocess.Popen[bytes], job: int | None, settings: Settings) -> None:
+    """Kill a process and every process it started.
+
+    Killing only git would leave helpers such as ``git-remote-https`` running, holding the network, the workspace
+    folder and git's output pipe. Windows terminates the Job Object (falling back to ``taskkill /T /F``); other
+    systems kill the whole process group.
+
+    Args:
+        process: Process started by ``start_git``.
+        job: Its Job Object handle, or None.
+        settings: Application settings (``git_kill_timeout_s``).
+    """
+    try:
+        if job is not None and windows_kernel32().TerminateJobObject(job, 1):
+            pass
+        elif os.name == "nt":
+            if process.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=settings.git_kill_timeout_s,
+                    check=False,
+                )
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("process_tree_kill_failed", extra={"pid": process.pid, "exc_type": type(exc).__name__})
+    if process.poll() is None:
+        process.kill()
+
+
+def collect_git_output(process: subprocess.Popen[bytes], job: int | None, step: str, settings: Settings) -> str:
+    """Wait for git to finish, killing its whole process tree if it runs past ``clone_timeout_s``.
+
+    Args:
+        process: Process started by ``start_git``.
+        job: Its Job Object handle, or None.
+        step: Git subcommand, for errors and logs.
         settings: Application settings (timeout and stderr log size).
 
     Returns:
         Standard output of the command.
 
     Raises:
-        AppError: CLONE_FAILED with ``step`` and ``reason`` (git_missing, timeout or exit_code) in the details.
+        AppError: CLONE_FAILED with ``step`` and ``reason`` (timeout or exit_code) in the details.
     """
-    step = args[0]
     try:
-        completed = subprocess.run(
-            ["git", *GIT_SAFE_CONFIG, *args],
-            cwd=cwd,
-            env=build_git_env(),
-            capture_output=True,
-            timeout=settings.clone_timeout_s,
-            check=False,
-            stdin=subprocess.DEVNULL,
-        )
-    except FileNotFoundError as exc:
-        raise AppError(
-            ErrorCode.CLONE_FAILED, "git is not installed on the server", {"step": step, "reason": "git_missing"}
-        ) from exc
+        stdout, stderr = process.communicate(timeout=settings.clone_timeout_s)
     except subprocess.TimeoutExpired as exc:
+        kill_process_tree(process, job, settings)
+        process.communicate()
         raise AppError(
             ErrorCode.CLONE_FAILED,
             f"git {step} timed out after {settings.clone_timeout_s}s",
             {"step": step, "reason": "timeout"},
         ) from exc
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode(errors="replace")[-settings.git_stderr_max_chars :].strip()
-        logger.warning("git_failed", extra={"step": step, "exit_code": completed.returncode, "stderr": stderr})
+    if process.returncode != 0:
+        message = stderr.decode(errors="replace")[-settings.git_stderr_max_chars :].strip()
+        logger.warning("git_failed", extra={"step": step, "exit_code": process.returncode, "stderr": message})
         raise AppError(
             ErrorCode.CLONE_FAILED,
             f"git {step} failed",
-            {"step": step, "reason": "exit_code", "exit_code": completed.returncode},
+            {"step": step, "reason": "exit_code", "exit_code": process.returncode},
         )
-    return completed.stdout.decode(errors="replace").strip()
+    return stdout.decode(errors="replace").strip()
 
 
 async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
-    """Run git in a worker thread so it works on every OS and asyncio event loop.
+    """Run one git command; if the calling task is cancelled, kill git and everything it started.
+
+    Launching is quick, so it happens on the event loop: a launch inside a thread could finish after a
+    cancellation and leak the process. Waiting happens in a thread (decision 8: no asyncio subprocesses).
+    ``asyncio.timeout`` or a shutdown cancels only the wait; this function then kills the process tree and waits
+    for the waiting thread to end, which is prompt once nothing holds git's pipes. So a cancelled job leaves no
+    process behind and the worker can exit at once.
 
     Args:
         args: Git arguments, without the leading "git".
@@ -589,63 +775,116 @@ async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
     Raises:
         AppError: CLONE_FAILED when git is missing, fails or times out.
     """
-    return await asyncio.to_thread(run_git_blocking, args, cwd, settings)
-
-
-async def remove_workspace(path: Path) -> None:
-    """Delete a run workspace without blocking the event loop.
-
-    Args:
-        path: Workspace directory.
-    """
-    await asyncio.to_thread(shutil.rmtree, path, True)
-
-
-@asynccontextmanager
-async def acquire_clone_slot(slots: asyncio.Semaphore, settings: Settings) -> AsyncIterator[None]:
-    """Hold one of the limited clone slots, waiting at most ``clone_queue_timeout_s`` for it.
-
-    Args:
-        slots: Semaphore shared by every clone in this process.
-        settings: Application settings.
-
-    Yields:
-        None while the slot is held; the slot is released on exit, also on errors.
-
-    Raises:
-        AppError: SERVER_BUSY with ``retry_after_s`` when no slot frees up in time.
-    """
+    process, job = start_git(args, cwd, settings)
+    waiter = asyncio.ensure_future(asyncio.to_thread(collect_git_output, process, job, args[0], settings))
     try:
-        async with asyncio.timeout(settings.clone_queue_timeout_s):
-            await slots.acquire()
-    except TimeoutError as exc:
-        logger.warning("clone_slot_timeout", extra={"wait_s": settings.clone_queue_timeout_s})
-        raise AppError(
-            ErrorCode.SERVER_BUSY,
-            "Too many repositories are being downloaded, try again shortly",
-            {RETRY_AFTER_DETAIL: settings.server_busy_retry_after_s},
-        ) from exc
-    try:
-        yield
+        return await asyncio.shield(waiter)
+    except asyncio.CancelledError:
+        await asyncio.shield(asyncio.to_thread(kill_process_tree, process, job, settings))
+        await asyncio.shield(asyncio.gather(waiter, return_exceptions=True))
+        logger.info("git_cancelled", extra={"step": args[0], "pid": process.pid})
+        raise
     finally:
-        slots.release()
+        if waiter.done():
+            close_kill_group(job)
 
 
-def validate_run_id(run_id: str) -> str:
-    """Make sure a run ID is safe to use as a folder name.
+def is_within(candidate: str, root: str) -> bool:
+    """Tell whether a path is the root itself or lies inside it, comparing absolute, case-normalized paths.
+
+    The check is lexical on purpose: it never follows symlinks, so a link inside the root that points elsewhere
+    is judged by where it sits, not by its target (callers must still refuse to chmod links).
 
     Args:
-        run_id: Run identifier.
+        candidate: Path to check.
+        root: Root folder.
 
     Returns:
-        The same run ID.
+        True for the root and anything under it; False for its parent, siblings and other drives.
+    """
+    candidate_abs = os.path.normcase(os.path.abspath(candidate))
+    root_abs = os.path.normcase(os.path.abspath(root))
+    try:
+        return os.path.commonpath([candidate_abs, root_abs]) == root_abs
+    except ValueError:
+        return False
+
+
+def make_writable(target: str, root: str) -> None:
+    """Give the owner write access to one entry of the tree being deleted, and to nothing else.
+
+    Args:
+        target: File or folder to change.
+        root: Root of the tree being deleted; paths outside it and symlinks (``chmod`` would follow them) are
+            left untouched.
 
     Raises:
-        AppError: VALIDATION_ERROR when the ID could escape the workspace root.
+        OSError: When the permission change fails.
     """
-    if RUN_ID_PATTERN.fullmatch(run_id) is None:
-        raise AppError(ErrorCode.VALIDATION_ERROR, "Invalid run id", {"field": "run_id"})
-    return run_id
+    if not is_within(target, root) or os.path.islink(target):
+        return
+    os.chmod(target, stat.S_IRWXU if os.path.isdir(target) else stat.S_IREAD | stat.S_IWRITE)
+
+
+def retry_writable_handler(root: str, left: list[str]) -> Callable[[Callable[..., object], str, BaseException], None]:
+    """Build the ``shutil.rmtree`` error handler that retries a refused delete once after making it writable.
+
+    Windows refuses to delete a file with the read-only flag (git sets it on object files); Linux refuses to delete
+    an entry of a folder without write permission. So both the entry and its parent are made writable, but only
+    when they lie inside ``root``: the root's own parent and anything outside the tree are never changed. Only
+    deletes are retried; a failed ``open``, ``lstat`` or ``scandir`` is recorded as left over.
+
+    Args:
+        root: Absolute path of the tree being deleted.
+        left: List that receives every path that could not be deleted.
+
+    Returns:
+        A function for ``shutil.rmtree(..., onexc=...)``.
+    """
+
+    def retry_writable(function: Callable[..., object], failed: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        if function not in DELETE_FUNCTIONS or not is_within(failed, root):
+            left.append(failed)
+            return
+        try:
+            make_writable(os.path.dirname(failed), root)
+            make_writable(failed, root)
+            function(failed)
+        except OSError:
+            left.append(failed)
+
+    return retry_writable
+
+
+def remove_tree_blocking(path: Path) -> list[str]:
+    """Delete a folder tree, making read-only entries inside it writable when a delete is refused.
+
+    Args:
+        path: Folder to delete; a missing folder is fine.
+
+    Returns:
+        Paths that could not be deleted (empty when everything is gone).
+    """
+    left: list[str] = []
+    shutil.rmtree(path, onexc=retry_writable_handler(os.path.abspath(path), left))
+    return left
+
+
+async def remove_workspace(path: Path) -> bool:
+    """Delete a workspace folder without blocking the event loop.
+
+    Args:
+        path: Workspace folder.
+
+    Returns:
+        True when the folder is gone; False (and a warning log) when some files could not be deleted.
+    """
+    left = await asyncio.to_thread(remove_tree_blocking, path)
+    if left:
+        logger.warning("workspace_remove_incomplete", extra={"workspace": path.name, "files_left": len(left)})
+    return not left
 
 
 async def checkout_commit(clone_url: str, commit_sha: str, workspace: Path, settings: Settings) -> None:
@@ -671,46 +910,6 @@ async def checkout_commit(clone_url: str, commit_sha: str, workspace: Path, sett
             "Downloaded commit does not match the pinned commit",
             {"step": "rev-parse", "reason": "sha_mismatch"},
         )
-
-
-async def clone_repo(
-    inspection: RepoInspection, settings: Settings, slots: asyncio.Semaphore, run_id: str | None = None
-) -> RepoSnapshot:
-    """Download exactly the inspected commit into a fresh workspace, limited by the shared clone slots.
-
-    Args:
-        inspection: Result of inspect_repo.
-        settings: Application settings.
-        slots: Semaphore that limits how many clones run at once.
-        run_id: Optional run identifier used as the workspace folder name.
-
-    Returns:
-        RepoSnapshot with the local path of the checked-out code.
-
-    Raises:
-        AppError: SERVER_BUSY when no clone slot frees up in time, VALIDATION_ERROR for a bad run_id,
-            CLONE_FAILED when the workspace exists or git fails.
-    """
-    run_dir = settings.workspace_root / (validate_run_id(run_id) if run_id is not None else uuid.uuid4().hex)
-    workspace = run_dir / "repo"
-    async with acquire_clone_slot(slots, settings):
-        try:
-            await asyncio.to_thread(run_dir.mkdir, parents=True, exist_ok=False)
-        except FileExistsError as exc:
-            raise AppError(
-                ErrorCode.CLONE_FAILED, "Workspace already exists", {"step": "workspace", "reason": "exists"}
-            ) from exc
-        try:
-            await asyncio.to_thread(workspace.mkdir)
-            await checkout_commit(inspection.metadata.clone_url, inspection.commit_sha, workspace, settings)
-        except (AppError, OSError):
-            await remove_workspace(run_dir)
-            raise
-    logger.info(
-        "repo_cloned",
-        extra={"repo": inspection.metadata.full_name, "sha": inspection.commit_sha[:12], "workspace": run_dir.name},
-    )
-    return RepoSnapshot(inspection=inspection, local_path=str(workspace), fetched_at=datetime.now(UTC))
 
 
 def is_forbidden_path_text(relative_path: str) -> bool:

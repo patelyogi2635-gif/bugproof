@@ -2,10 +2,23 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, Request
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ASYNCPG_URL_PREFIX = "postgresql+asyncpg://"
+HEARTBEATS_PER_LEASE = 3
+
+
+def heartbeat_interval_s(lease_s: float) -> float:
+    """Return how often a running job renews its lease.
+
+    Args:
+        lease_s: Lease length in seconds.
+
+    Returns:
+        A third of the lease, so two renewals can fail before the lease runs out.
+    """
+    return lease_s / HEARTBEATS_PER_LEASE
 
 
 class Settings(BaseSettings):
@@ -17,7 +30,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -31,8 +44,7 @@ class Settings(BaseSettings):
     max_repo_size_mb: int = Field(default=50, gt=0)
     max_files: int = Field(default=3000, gt=0)
     clone_timeout_s: float = Field(default=120.0, gt=0)
-    max_concurrent_clones: int = Field(default=4, gt=0)
-    clone_queue_timeout_s: float = Field(default=10.0, gt=0)
+    git_kill_timeout_s: float = Field(default=5.0, gt=0)
     server_busy_retry_after_s: int = Field(default=10, ge=1)
     git_stderr_max_chars: int = Field(default=500, gt=0)
     workspace_root: Path = Path("workspaces")
@@ -81,6 +93,50 @@ class Settings(BaseSettings):
     runs_page_default: int = Field(default=20, ge=1)
     runs_page_max: int = Field(default=100, ge=1)
     run_cursor_max_chars: int = Field(default=200, ge=32)
+    worker_max_jobs: int = Field(default=2, ge=1, le=64)
+    worker_poll_interval_s: float = Field(default=1.0, gt=0)
+    worker_lease_s: float = Field(default=60.0, gt=0)
+    worker_lease_safety_margin_s: float = Field(default=5.0, gt=0)
+    worker_heartbeat_retry_s: float = Field(default=2.0, gt=0)
+    worker_sweep_interval_s: float = Field(default=15.0, gt=0)
+    worker_sweep_batch: int = Field(default=50, ge=1)
+    worker_max_attempts: int = Field(default=3, ge=1, le=20)
+    worker_retry_base_s: float = Field(default=5.0, ge=0)
+    worker_retry_max_delay_s: float = Field(default=300.0, ge=0)
+    worker_shutdown_grace_s: float = Field(default=30.0, ge=0)
+    worker_db_error_backoff_s: float = Field(default=5.0, gt=0)
+    run_job_timeout_s: float = Field(default=600.0, gt=0)
+    workspace_ttl_s: int = Field(default=3600, ge=0)
+    workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
+    max_queued_runs: int = Field(default=100, ge=1)
+    sse_poll_interval_s: float = Field(default=1.0, gt=0)
+    sse_keepalive_s: float = Field(default=15.0, gt=0)
+    sse_max_stream_s: float = Field(default=600.0, gt=0)
+    sse_batch_size: int = Field(default=100, ge=1, le=1000)
+    sse_max_streams: int = Field(default=100, ge=1)
+    sse_retry_ms: int = Field(default=2000, ge=100)
+    map_api_max_budget: int = Field(default=16000, ge=0)
+
+    @model_validator(mode="after")
+    def check_timeout_order(self) -> "Settings":
+        """Reject timeout combinations that would break the worker's safety rules.
+
+        A cancelled job cannot stop its git thread, so the clone must time out before the whole job does.
+        The heartbeat runs every third of the lease and the job fences itself ``worker_lease_safety_margin_s``
+        before the lease ends, so at least one renewal must fit before that local deadline.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When ``clone_timeout_s >= run_job_timeout_s`` or the safety margin leaves no room for
+                a heartbeat inside the lease.
+        """
+        if self.clone_timeout_s >= self.run_job_timeout_s:
+            raise ValueError("clone_timeout_s must be smaller than run_job_timeout_s")
+        if heartbeat_interval_s(self.worker_lease_s) + self.worker_lease_safety_margin_s >= self.worker_lease_s:
+            raise ValueError("worker_lease_s / 3 + worker_lease_safety_margin_s must be smaller than worker_lease_s")
+        return self
 
     @field_validator("log_level", mode="before")
     @classmethod

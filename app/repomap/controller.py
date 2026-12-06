@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import io
+import json
 import logging
 import math
 import os
@@ -60,6 +62,19 @@ MAX_SYMBOL_DEPTH = 2
 SOURCE_ROOTS = ("src", "")
 MAX_RENDERED_PATH_CHARS = 300
 OVERLOAD_DECORATOR = "overload"
+MAP_CONFIG_FIELDS = (
+    "repomap_max_file_bytes",
+    "repomap_max_files",
+    "repomap_skip_dirs",
+    "repomap_max_signature_chars",
+    "repomap_max_hotspots",
+    "repomap_weight_complexity",
+    "repomap_weight_fan_in",
+    "repomap_weight_untested",
+    "repomap_weight_size",
+)
+RENDER_ONLY_FIELDS = ("repomap_token_budget", "repomap_chars_per_token")
+CONFIG_HASH_CHARS = 16
 
 
 def is_skipped_dir(name: str, skip_dirs: frozenset[str]) -> bool:
@@ -1076,3 +1091,19 @@ def dump_repo_map(repo_map: RepoMap) -> str:
         Indented JSON ending with a newline.
     """
     return repo_map.model_dump_json(indent=2) + "\n"
+
+
+def map_config_hash(settings: Settings) -> str:
+    """Fingerprint the settings that change the map JSON, for the map cache key.
+
+    Render-only settings (token budget, chars per token) are left out: they change the text, not the map.
+
+    Args:
+        settings: Application settings.
+
+    Returns:
+        First 16 hex characters of the SHA-256 of the canonical JSON of ``MAP_CONFIG_FIELDS``.
+    """
+    values = {name: getattr(settings, name) for name in MAP_CONFIG_FIELDS}
+    canonical = json.dumps(values, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:CONFIG_HASH_CHARS]

@@ -1,22 +1,31 @@
+import asyncio
 import base64
 import binascii
 import json
 import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.core.config import Settings
 from app.core.db import transaction
-from app.core.errors import AppError, ErrorCode
+from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
 from app.core.logging import run_id_var
-from app.repos.controller import inspect_repo
+from app.repomap.controller import render_repo_map
+from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
+from app.repomap.repository import get_cached_map
+from app.repos.controller import check_repo_tree, resolve_repo
 from app.runs.model import (
     ALLOWED_TRANSITIONS,
+    TERMINAL_STATUSES,
     EventType,
     RunCreate,
+    RunEvent,
+    RunMapOut,
     RunOut,
     RunPage,
     RunRecord,
@@ -24,9 +33,11 @@ from app.runs.model import (
 )
 from app.runs.repository import (
     append_event,
+    count_queued,
     find_reusable_run,
     get_run,
     insert_run,
+    list_events,
     list_runs_page,
     lock_run_key,
     run_lock_key,
@@ -38,6 +49,7 @@ logger = logging.getLogger(__name__)
 GITHUB_WEB_URL = "https://github.com"
 SHORT_SHA_LENGTH = 12
 INVALID_CURSOR_MESSAGE = "Invalid pagination cursor"
+MAX_EVENT_ID_DIGITS = 10
 
 
 def can_transition(current: RunStatus, target: RunStatus) -> bool:
@@ -146,8 +158,9 @@ async def create_run(
 ) -> tuple[RunOut, bool]:
     """Create a run for a pinned commit, or return the recent run for the same commit.
 
-    The GitHub inspection happens before any transaction opens, so no pooled connection waits on the network.
-    An advisory lock on ``repo@sha`` makes concurrent identical requests produce exactly one run.
+    GitHub cost: resolving the commit takes two calls. A reusable run is returned right after them, so the heavy
+    recursive tree listing is only fetched when a new run is really created. No transaction is open during any
+    GitHub call. An advisory lock on ``repo@sha`` makes concurrent identical requests produce exactly one run.
 
     Args:
         engine: Shared engine.
@@ -159,24 +172,52 @@ async def create_run(
         The run and True when it was created, or the reused run and False.
 
     Raises:
-        AppError: From the inspection (invalid URL, repo not found, limits, rate limit) or DB_UNAVAILABLE.
+        AppError: From GitHub (invalid URL, repo not found, limits, rate limit), SERVER_BUSY when
+            ``max_queued_runs`` runs are already waiting, or DB_UNAVAILABLE.
     """
-    inspection = await inspect_repo(client, body.repo_url, body.ref, settings)
-    full_name = inspection.metadata.full_name
-    sha = inspection.commit_sha
+    resolved = await resolve_repo(client, body.repo_url, body.ref, settings)
+    full_name = resolved.metadata.full_name
+    sha = resolved.commit_sha
     async with transaction(engine, settings) as conn:
-        await lock_run_key(conn, run_lock_key(full_name, sha))
         run = await find_reusable_run(conn, full_name, sha, settings.run_dedupe_window_s)
-        created = run is None
-        if run is None:
-            run = await insert_run(conn, uuid4(), full_name, f"{GITHUB_WEB_URL}/{full_name}", inspection.ref, sha)
-            await append_event(conn, run.id, EventType.RUN_CREATED, {"commit_sha": sha, "ref": inspection.ref})
+    if run is None:
+        inspection = await check_repo_tree(client, resolved, settings)
+        async with transaction(engine, settings) as conn:
+            await lock_run_key(conn, run_lock_key(full_name, sha))
+            run = await find_reusable_run(conn, full_name, sha, settings.run_dedupe_window_s)
+            created = run is None
+            if run is None:
+                await ensure_queue_capacity(conn, settings)
+                run = await insert_run(conn, uuid4(), full_name, f"{GITHUB_WEB_URL}/{full_name}", inspection.ref, sha)
+                await append_event(conn, run.id, EventType.RUN_CREATED, {"commit_sha": sha, "ref": inspection.ref})
+    else:
+        created = False
     run_id_var.set(str(run.id))
     logger.info(
         "run_created" if created else "run_reused",
         extra={"repo": full_name, "commit_sha": sha[:SHORT_SHA_LENGTH], "status": run.status.value},
     )
     return to_run_out(run), created
+
+
+async def ensure_queue_capacity(conn: AsyncConnection, settings: Settings) -> None:
+    """Refuse new runs while ``max_queued_runs`` runs are already waiting (backpressure).
+
+    Args:
+        conn: Connection inside the run-creating transaction.
+        settings: Application settings.
+
+    Raises:
+        AppError: SERVER_BUSY with ``retry_after_s``.
+    """
+    waiting = await count_queued(conn)
+    if waiting >= settings.max_queued_runs:
+        logger.warning("run_queue_full", extra={"queued": waiting, "max": settings.max_queued_runs})
+        raise AppError(
+            ErrorCode.SERVER_BUSY,
+            "Too many runs are waiting, try again later",
+            {RETRY_AFTER_DETAIL: settings.server_busy_retry_after_s},
+        )
 
 
 async def get_run_or_404(engine: AsyncEngine, run_id: UUID, settings: Settings) -> RunOut:
@@ -244,7 +285,9 @@ async def transition_run(
 ) -> RunOut:
     """Move a run to a new state and record a ``status_changed`` event in the same transaction.
 
-    Used by the worker (Phase 3b). The move is a compare-and-set, so of two concurrent callers only one wins.
+    For moves outside the worker's lease, such as failing a queued run. Runs start only through the worker's
+    claim, so ``running`` is never a valid target here. The move is a compare-and-set, so of two concurrent
+    callers only one wins.
 
     Args:
         engine: Shared engine.
@@ -258,9 +301,15 @@ async def transition_run(
         The updated run.
 
     Raises:
-        AppError: RUN_NOT_FOUND for an unknown run; INVALID_RUN_TRANSITION when the state machine does not allow
-            the move from the run's current state (or another caller moved it first).
+        AppError: RUN_NOT_FOUND for an unknown run; INVALID_RUN_TRANSITION when the target is ``running``, or the
+            state machine does not allow the move from the run's current state (or another caller moved it first).
     """
+    if target == RunStatus.RUNNING:
+        raise AppError(
+            ErrorCode.INVALID_RUN_TRANSITION,
+            "Runs start only when a worker claims them",
+            {"run_id": str(run_id), "to": target.value},
+        )
     async with transaction(engine, settings) as conn:
         record = await transition_status(conn, run_id, target, allowed_sources(target), error_code, error_message)
         if record is None:
@@ -277,3 +326,236 @@ async def transition_run(
     run_id_var.set(str(run_id))
     logger.info("run_status_changed", extra={"status": target.value})
     return to_run_out(record)
+
+
+def resolve_start_seq(last_event_id: str | None, after: int | None) -> int:
+    """Pick where an event stream starts: after the browser's ``Last-Event-ID``, else after ``?after=``, else 0.
+
+    Args:
+        last_event_id: ``Last-Event-ID`` header sent by an ``EventSource`` when it reconnects.
+        after: ``after`` query parameter for the first connection.
+
+    Returns:
+        Sequence number; events with a larger ``seq`` are sent.
+
+    Raises:
+        AppError: VALIDATION_ERROR when the header is not a non-negative integer of at most 10 digits.
+    """
+    if last_event_id is None:
+        return after or 0
+    value = last_event_id.strip()
+    if not value.isascii() or not value.isdigit() or len(value) > MAX_EVENT_ID_DIGITS:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Invalid Last-Event-ID", {"field": "Last-Event-ID"})
+    return int(value)
+
+
+def format_sse_event(event: RunEvent) -> str:
+    """Render one stored event as a Server-Sent Events frame.
+
+    Args:
+        event: Stored event.
+
+    Returns:
+        ``id``, ``event`` and one-line JSON ``data`` fields, ended by a blank line.
+    """
+    payload = {"run_id": str(event.run_id), "seq": event.seq, "data": event.data, "at": event.created_at.isoformat()}
+    return f"id: {event.seq}\nevent: {event.type.value}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+def format_sse_error(error: AppError) -> str:
+    """Render a server-side failure inside an open stream, where an HTTP error status is no longer possible.
+
+    Args:
+        error: The failure.
+
+    Returns:
+        An ``error`` frame without an ``id``, so the client's resume position is unchanged.
+    """
+    payload = {"code": error.code.value, "message": error.message}
+    return f"event: error\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+async def poll_run_events(
+    engine: AsyncEngine, run_id: UUID, after_seq: int, settings: Settings
+) -> tuple[RunStatus | None, list[RunEvent]]:
+    """Read the run's status and its next events in one short transaction.
+
+    The status is read first: a run's final events commit together with its terminal status, so once a terminal
+    status is visible, every event of the run is visible to the event query that follows.
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        after_seq: Last sequence number already sent.
+        settings: Application settings (``sse_batch_size``).
+
+    Returns:
+        The run's status (None when the run is gone) and up to ``sse_batch_size`` events.
+    """
+    async with transaction(engine, settings) as conn:
+        record = await get_run(conn, run_id)
+        events = await list_events(conn, run_id, after_seq, settings.sse_batch_size)
+    return (record.status if record else None), events
+
+
+async def stream_run_events(
+    engine: AsyncEngine,
+    run_id: UUID,
+    after_seq: int,
+    settings: Settings,
+    is_disconnected: Callable[[], Awaitable[bool]],
+    open_streams: set[object],
+) -> AsyncIterator[str]:
+    """Stream a run's events as SSE frames until the run is finished and every event is sent.
+
+    No database connection is held between polls: each poll is its own short transaction and the sleep happens
+    outside it. The stream also ends after ``sse_max_stream_s`` (the browser reconnects with ``Last-Event-ID``),
+    when the client disconnects, or with an ``error`` frame when the database fails.
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        after_seq: Send only events after this sequence number.
+        settings: Application settings (``sse_*``).
+        is_disconnected: Tells whether the client went away.
+        open_streams: Registry of open streams in this process, for the ``sse_max_streams`` cap.
+
+    Yields:
+        SSE frames: ``retry`` once, then events, and ``: ping`` comments while idle.
+    """
+    marker = object()
+    open_streams.add(marker)
+    try:
+        yield f"retry: {settings.sse_retry_ms}\n\n"
+        started = time.monotonic()
+        last_sent = started
+        while not await is_disconnected():
+            try:
+                status, events = await poll_run_events(engine, run_id, after_seq, settings)
+            except AppError as exc:
+                yield format_sse_error(exc)
+                return
+            for event in events:
+                yield format_sse_event(event)
+                after_seq = event.seq
+                last_sent = time.monotonic()
+            drained = len(events) < settings.sse_batch_size
+            if status is None or (status in TERMINAL_STATUSES and drained):
+                return
+            if not drained:
+                continue
+            now = time.monotonic()
+            if now - started >= settings.sse_max_stream_s:
+                return
+            if now - last_sent >= settings.sse_keepalive_s:
+                yield ": ping\n\n"
+                last_sent = now
+            await asyncio.sleep(settings.sse_poll_interval_s)
+    finally:
+        open_streams.discard(marker)
+
+
+def ensure_stream_capacity(open_streams: set[object], settings: Settings) -> None:
+    """Refuse a new event stream when this process already serves ``sse_max_streams``.
+
+    Args:
+        open_streams: Registry of open streams in this process.
+        settings: Application settings.
+
+    Raises:
+        AppError: SERVER_BUSY with ``retry_after_s``.
+    """
+    if len(open_streams) >= settings.sse_max_streams:
+        raise AppError(
+            ErrorCode.SERVER_BUSY,
+            "Too many open event streams, try again shortly",
+            {RETRY_AFTER_DETAIL: settings.server_busy_retry_after_s},
+        )
+
+
+def resolve_map_budget(budget: int | None, settings: Settings) -> int:
+    """Apply the default render budget and enforce the API maximum.
+
+    Args:
+        budget: Requested token budget, or None for ``repomap_token_budget``.
+        settings: Application settings.
+
+    Returns:
+        Budget to render with.
+
+    Raises:
+        AppError: VALIDATION_ERROR when ``budget`` is outside ``0..map_api_max_budget``.
+    """
+    if budget is None:
+        return min(settings.repomap_token_budget, settings.map_api_max_budget)
+    if not 0 <= budget <= settings.map_api_max_budget:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            f"budget must be between 0 and {settings.map_api_max_budget}",
+            {"field": "budget", "max": settings.map_api_max_budget},
+        )
+    return budget
+
+
+def build_run_map(run: RunRecord, map_json: str, budget: int, settings: Settings) -> RunMapOut:
+    """Parse a stored map and render it within the budget (CPU work: call it in a thread).
+
+    Args:
+        run: Finished run.
+        map_json: Canonical map JSON from the cache.
+        budget: Token budget for the rendered text.
+        settings: Application settings.
+
+    Returns:
+        RunMapOut.
+    """
+    repo_map = RepoMap.model_validate_json(map_json)
+    rendered = render_repo_map(repo_map, budget, settings)
+    return RunMapOut(
+        run_id=run.id,
+        commit_sha=run.commit_sha,
+        schema_version=repo_map.schema_version,
+        budget=budget,
+        estimated_tokens=rendered.estimated_tokens,
+        rendered=rendered.text,
+        map=repo_map,
+    )
+
+
+async def get_run_map(engine: AsyncEngine, run_id: UUID, budget: int | None, settings: Settings) -> RunMapOut:
+    """Return the repo map a run produced, with a token-budgeted rendering.
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        budget: Token budget for the rendered text; the configured default when None.
+        settings: Application settings.
+
+    Returns:
+        RunMapOut.
+
+    Raises:
+        AppError: RUN_NOT_FOUND; MAP_NOT_READY (409) while the run has no map yet, or when the stored map's schema
+            is older than this code; VALIDATION_ERROR for a bad budget.
+    """
+    size = resolve_map_budget(budget, settings)
+    async with transaction(engine, settings) as conn:
+        run = await get_run(conn, run_id)
+        if run is None:
+            raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
+        if run.map_config_hash is None or run.map_schema_version is None:
+            raise AppError(
+                ErrorCode.MAP_NOT_READY, "The run has no repo map yet", {"run_id": str(run_id), "status": run.status}
+            )
+        if run.map_schema_version != REPO_MAP_SCHEMA_VERSION:
+            raise AppError(
+                ErrorCode.MAP_NOT_READY,
+                "The stored repo map uses an older schema; start a new run",
+                {"run_id": str(run_id), "reason": "schema_outdated"},
+            )
+        map_json = await get_cached_map(conn, run.commit_sha, run.map_schema_version, run.map_config_hash)
+    if map_json is None:
+        raise AppError(
+            ErrorCode.MAP_NOT_READY, "The stored repo map is gone; start a new run", {"reason": "map_missing"}
+        )
+    return await asyncio.to_thread(build_run_map, run, map_json, size, settings)

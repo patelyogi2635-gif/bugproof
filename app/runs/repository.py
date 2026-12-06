@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
@@ -41,6 +41,10 @@ from app.runs.model import (
 )
 
 RUN_LOCK_PREFIX = "run:"
+CLEARED_LEASE: dict[str, None] = {"lease_token": None, "lease_owner": None, "lease_expires_at": None}
+LEASE_INVARIANT_SQL = (
+    "(status = 'running') = (lease_token IS NOT NULL AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)"
+)
 
 
 def sql_in_list(values: list[str]) -> str:
@@ -71,12 +75,23 @@ runs = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("started_at", DateTime(timezone=True)),
     Column("finished_at", DateTime(timezone=True)),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    Column("next_attempt_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("lease_token", Uuid),
+    Column("lease_owner", Text),
+    Column("lease_expires_at", DateTime(timezone=True)),
+    Column("map_schema_version", Integer),
+    Column("map_config_hash", Text),
     CheckConstraint(f"status IN ({sql_in_list([s.value for s in RunStatus])})", name="status_valid"),
     CheckConstraint("commit_sha ~ '^[0-9a-f]{40}$'", name="commit_sha_hex"),
     CheckConstraint("event_seq >= 0", name="event_seq_non_negative"),
+    CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+    CheckConstraint(LEASE_INVARIANT_SQL, name="lease_matches_status"),
     Index("ix_runs_created_at_id", "created_at", "id"),
     Index("ix_runs_repo_sha_created_at", "repo_full_name", "commit_sha", "created_at"),
     Index("ix_runs_active_status", "status", postgresql_where=text("status IN ('queued', 'running')")),
+    Index("ix_runs_claimable", "next_attempt_at", "created_at", postgresql_where=text("status = 'queued'")),
+    Index("ix_runs_lease_expiry", "lease_expires_at", postgresql_where=text("status = 'running'")),
 )
 
 findings = Table(
@@ -243,27 +258,33 @@ async def transition_status(
 ) -> RunRecord | None:
     """Move a run to a new state only if it is still in one of the allowed states (compare-and-set).
 
-    The check and the write are one UPDATE, so two concurrent callers can never both succeed.
+    The check and the write are one UPDATE, so two concurrent callers can never both succeed. This path never
+    starts a run (only ``claim_next_run`` does, because a running run must hold a lease), and it clears any lease,
+    so a worker still holding one is fenced out on its next write.
 
     Args:
         conn: Connection inside an open transaction.
         run_id: Run ID.
-        to: Target state.
+        to: Target state; never ``running``.
         allowed_from: States the run may be in for the move to happen.
         error_code: Error code to store, for a move to ``failed``.
         error_message: Client-safe error message to store.
 
     Returns:
         The updated run, or None when the run does not exist or is in a state outside ``allowed_from``.
+
+    Raises:
+        ValueError: When ``to`` is ``running`` (a programming error).
     """
+    if to == RunStatus.RUNNING:
+        raise ValueError("runs start only through claim_next_run")
     values: dict[str, Any] = {
         "status": to.value,
         "updated_at": func.now(),
         "error_code": error_code,
         "error_message": error_message,
+        **CLEARED_LEASE,
     }
-    if to == RunStatus.RUNNING:
-        values["started_at"] = func.now()
     if to in TERMINAL_STATUSES:
         values["finished_at"] = func.now()
     statement = (
@@ -277,7 +298,11 @@ async def transition_status(
 
 
 async def append_event(
-    conn: AsyncConnection, run_id: UUID, event_type: EventType, data: dict[str, Any] | None = None
+    conn: AsyncConnection,
+    run_id: UUID,
+    event_type: EventType,
+    data: dict[str, Any] | None = None,
+    lease_token: UUID | None = None,
 ) -> RunEvent:
     """Append an event with the next per-run sequence number.
 
@@ -289,15 +314,20 @@ async def append_event(
         run_id: Run ID.
         event_type: Kind of event.
         data: Small JSON payload. Never put secrets, prompts or repository code here.
+        lease_token: When given, the event is written only while the run is still leased with this token, so a
+            worker that lost its lease cannot add progress events to a run it no longer owns.
 
     Returns:
         The stored event.
 
     Raises:
-        AppError: RUN_NOT_FOUND when the run does not exist.
+        AppError: RUN_NOT_FOUND when the run does not exist; LEASE_LOST when ``lease_token`` no longer holds it.
     """
-    bump = update(runs).where(runs.c.id == run_id).values(event_seq=runs.c.event_seq + 1).returning(runs.c.event_seq)
+    match = fenced(run_id, lease_token) if lease_token is not None else (runs.c.id == run_id,)
+    bump = update(runs).where(*match).values(event_seq=runs.c.event_seq + 1).returning(runs.c.event_seq)
     seq = (await conn.execute(bump)).scalar_one_or_none()
+    if seq is None and lease_token is not None:
+        raise AppError(ErrorCode.LEASE_LOST, "Run lease lost", {"run_id": str(run_id)})
     if seq is None:
         raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
     statement = (
@@ -329,3 +359,238 @@ async def list_events(conn: AsyncConnection, run_id: UUID, after_seq: int, limit
     )
     rows = (await conn.execute(query)).mappings().all()
     return [RunEvent.model_validate(dict(row)) for row in rows]
+
+
+def interval_s(seconds: float) -> Any:
+    """Build a SQL interval bound parameter, to add to ``now()`` on the database clock.
+
+    Args:
+        seconds: Length in seconds.
+
+    Returns:
+        A bound INTERVAL expression.
+    """
+    return literal(timedelta(seconds=seconds), Interval)
+
+
+def fenced(run_id: UUID, lease_token: UUID) -> tuple[Any, ...]:
+    """Build the WHERE clause that only matches a run still held under this exact lease.
+
+    Args:
+        run_id: Run ID.
+        lease_token: Token handed out by the claim.
+
+    Returns:
+        Conditions for ``update(runs).where(...)``.
+    """
+    return (runs.c.id == run_id, runs.c.lease_token == lease_token, runs.c.status == RunStatus.RUNNING.value)
+
+
+async def claim_next_run(conn: AsyncConnection, worker_id: str, lease_s: float) -> RunRecord | None:
+    """Claim the oldest due queued run and lease it to this worker.
+
+    ``FOR UPDATE SKIP LOCKED`` lets many workers run this at once: each locks a different row and skips the rows
+    other claimers hold, so a run is never claimed twice and no claimer waits. Every claim gets a new lease token
+    (the fencing token) and counts as one attempt.
+
+    Args:
+        conn: Connection inside an open transaction.
+        worker_id: Name of the claiming worker, stored for debugging.
+        lease_s: Lease length; the lease ends at the database's ``now() + lease_s``.
+
+    Returns:
+        The claimed run, now ``running``, or None when no run is due.
+    """
+    candidate = (
+        select(runs.c.id)
+        .where(runs.c.status == RunStatus.QUEUED.value, runs.c.next_attempt_at <= func.now())
+        .order_by(runs.c.next_attempt_at, runs.c.created_at)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .scalar_subquery()
+    )
+    statement = (
+        update(runs)
+        .where(runs.c.id == candidate, runs.c.status == RunStatus.QUEUED.value)
+        .values(
+            status=RunStatus.RUNNING.value,
+            attempts=runs.c.attempts + 1,
+            lease_token=uuid4(),
+            lease_owner=worker_id,
+            lease_expires_at=func.now() + interval_s(lease_s),
+            started_at=func.coalesce(runs.c.started_at, func.now()),
+            updated_at=func.now(),
+            error_code=None,
+            error_message=None,
+        )
+        .returning(runs)
+    )
+    row = (await conn.execute(statement)).mappings().first()
+    return RunRecord.model_validate(dict(row)) if row else None
+
+
+async def extend_lease(conn: AsyncConnection, run_id: UUID, lease_token: UUID, lease_s: float) -> datetime | None:
+    """Renew a lease (the heartbeat).
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        lease_token: Token from the claim.
+        lease_s: New lease length from the database's ``now()``.
+
+    Returns:
+        The new expiry time, or None when the lease is no longer ours (the job must stop).
+    """
+    statement = (
+        update(runs)
+        .where(*fenced(run_id, lease_token))
+        .values(lease_expires_at=func.now() + interval_s(lease_s))
+        .returning(runs.c.lease_expires_at)
+    )
+    return (await conn.execute(statement)).scalar_one_or_none()
+
+
+async def complete_run(
+    conn: AsyncConnection, run_id: UUID, lease_token: UUID, map_schema_version: int, map_config_hash: str
+) -> RunRecord | None:
+    """Mark a leased run ``done`` and release its lease.
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        lease_token: Token from the claim.
+        map_schema_version: Schema version of the stored repo map.
+        map_config_hash: Config hash of the stored repo map.
+
+    Returns:
+        The finished run, or None when the lease is no longer ours.
+    """
+    statement = (
+        update(runs)
+        .where(*fenced(run_id, lease_token))
+        .values(
+            status=RunStatus.DONE.value,
+            map_schema_version=map_schema_version,
+            map_config_hash=map_config_hash,
+            finished_at=func.now(),
+            updated_at=func.now(),
+            **CLEARED_LEASE,
+        )
+        .returning(runs)
+    )
+    row = (await conn.execute(statement)).mappings().first()
+    return RunRecord.model_validate(dict(row)) if row else None
+
+
+async def fail_run(
+    conn: AsyncConnection, run_id: UUID, lease_token: UUID, error_code: str, error_message: str
+) -> RunRecord | None:
+    """Mark a leased run ``failed`` and release its lease.
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        lease_token: Token from the claim.
+        error_code: Error code to store.
+        error_message: Client-safe message to store.
+
+    Returns:
+        The failed run, or None when the lease is no longer ours.
+    """
+    statement = (
+        update(runs)
+        .where(*fenced(run_id, lease_token))
+        .values(
+            status=RunStatus.FAILED.value,
+            error_code=error_code,
+            error_message=error_message,
+            finished_at=func.now(),
+            updated_at=func.now(),
+            **CLEARED_LEASE,
+        )
+        .returning(runs)
+    )
+    row = (await conn.execute(statement)).mappings().first()
+    return RunRecord.model_validate(dict(row)) if row else None
+
+
+async def requeue_run(
+    conn: AsyncConnection, run_id: UUID, lease_token: UUID, delay_s: float, count_attempt: bool
+) -> RunRecord | None:
+    """Put a leased run back in the queue, due after ``delay_s``, and release its lease.
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        lease_token: Token from the claim.
+        delay_s: Seconds from the database's ``now()`` until the run may be claimed again.
+        count_attempt: False when the attempt was cut short by a graceful shutdown and must not use up a retry.
+
+    Returns:
+        The queued run, or None when the lease is no longer ours.
+    """
+    statement = (
+        update(runs)
+        .where(*fenced(run_id, lease_token))
+        .values(
+            status=RunStatus.QUEUED.value,
+            attempts=runs.c.attempts if count_attempt else func.greatest(runs.c.attempts - 1, 0),
+            next_attempt_at=func.now() + interval_s(delay_s),
+            updated_at=func.now(),
+            **CLEARED_LEASE,
+        )
+        .returning(runs)
+    )
+    row = (await conn.execute(statement)).mappings().first()
+    return RunRecord.model_validate(dict(row)) if row else None
+
+
+async def lock_expired_runs(conn: AsyncConnection, limit: int) -> list[RunRecord]:
+    """Lock running runs whose lease has expired on the database clock, skipping rows other sweepers hold.
+
+    Args:
+        conn: Connection inside an open transaction; the locks last until it ends.
+        limit: Maximum rows to lock.
+
+    Returns:
+        The expired runs, oldest expiry first. Release each with ``requeue_run`` or ``fail_run`` using its own
+        ``lease_token`` in the same transaction.
+    """
+    query = (
+        select(runs)
+        .where(runs.c.status == RunStatus.RUNNING.value, runs.c.lease_expires_at < func.now())
+        .order_by(runs.c.lease_expires_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    rows = (await conn.execute(query)).mappings().all()
+    return [RunRecord.model_validate(dict(row)) for row in rows]
+
+
+async def count_queued(conn: AsyncConnection) -> int:
+    """Count runs waiting in the queue.
+
+    Args:
+        conn: Open connection.
+
+    Returns:
+        Number of ``queued`` runs.
+    """
+    query = select(func.count()).select_from(runs).where(runs.c.status == RunStatus.QUEUED.value)
+    return (await conn.execute(query)).scalar_one()
+
+
+async def get_run_statuses(conn: AsyncConnection, run_ids: list[UUID]) -> dict[UUID, RunRecord]:
+    """Load several runs at once, for workspace cleanup.
+
+    Args:
+        conn: Open connection.
+        run_ids: Run IDs.
+
+    Returns:
+        Runs by ID; unknown IDs are missing from the result.
+    """
+    if not run_ids:
+        return {}
+    rows = (await conn.execute(select(runs).where(runs.c.id.in_(run_ids)))).mappings().all()
+    return {row["id"]: RunRecord.model_validate(dict(row)) for row in rows}

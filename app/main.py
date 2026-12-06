@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
     app.state.github_client = build_github_client(settings)
-    app.state.clone_slots = asyncio.Semaphore(settings.max_concurrent_clones)
+    app.state.sse_streams = set()
     app.state.migration_head = await asyncio.to_thread(migration_head)
     app.state.engine = build_engine(settings) if settings.database_url is not None else None
     if app.state.engine is None:
@@ -39,7 +39,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "version": settings.app_version,
             "github_token_configured": settings.github_token is not None,
             "workspace_root": str(settings.workspace_root),
-            "max_concurrent_clones": settings.max_concurrent_clones,
             "database_configured": app.state.engine is not None,
             "db_pool_size": settings.db_pool_size,
             "db_max_overflow": settings.db_max_overflow,
@@ -77,6 +76,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(repo_router, prefix="/repos", tags=["repos"])
     app.include_router(runs_router, prefix="/runs", tags=["runs"])
     return app
-
-
-app = create_app()

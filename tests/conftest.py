@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -14,16 +14,71 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
-from app.core.db import build_alembic_config, build_engine
+from app.core.db import build_alembic_config, build_engine, load_all_tables
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import get_request_id
 from app.main import create_app
-from app.runs.repository import metadata
 
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
 TEST_DATABASE_SUFFIX = "_test"
 DB_FIXTURE = "migrated_database_url"
+SETTINGS_ENV_PREFIX = "BUGPROOF_"
+KEPT_ENV = frozenset({TEST_DATABASE_URL_ENV})
+PROXY_ENV = frozenset({"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"})
+
+
+def is_stray_env(name: str) -> bool:
+    """Tell whether an environment variable could change how the code under test behaves.
+
+    Args:
+        name: Variable name. Compared in upper case, because Settings matches names case-insensitively and
+            proxy variables exist in both cases.
+
+    Returns:
+        True for every ``BUGPROOF_*`` variable except the test database URL, and for proxy variables.
+    """
+    upper = name.upper()
+    if upper in KEPT_ENV:
+        return False
+    return upper.startswith(SETTINGS_ENV_PREFIX) or upper in PROXY_ENV
+
+
+def stray_env_names(environ: Mapping[str, str]) -> list[str]:
+    """List the environment variables a test must not see.
+
+    Args:
+        environ: Environment to check.
+
+    Returns:
+        Names of stray variables, in the environment's order.
+    """
+    return [name for name in environ if is_stray_env(name)]
+
+
+def isolate_environment(patch: pytest.MonkeyPatch) -> None:
+    """Remove stray environment variables and stop Settings from reading ``.env``, undone when ``patch`` ends.
+
+    Args:
+        patch: MonkeyPatch whose teardown restores everything changed here.
+    """
+    for name in stray_env_names(os.environ):
+        patch.delenv(name, raising=False)
+    patch.setitem(Settings.model_config, "env_file", None)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_session_environment() -> Iterator[None]:
+    """Isolate session fixtures too, such as the migration run, whose Alembic env.py builds its own Settings."""
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_environment(patch)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate every test from the developer's shell and ``.env``, including variables set by wider fixtures."""
+    isolate_environment(monkeypatch)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -93,7 +148,7 @@ async def db_engine(migrated_database_url: str, settings: Settings) -> AsyncIter
     The engine is per test because asyncpg connections belong to one event loop, and each test has its own loop.
     """
     engine = build_engine(settings, url=migrated_database_url)
-    tables = ", ".join(table.name for table in metadata.sorted_tables)
+    tables = ", ".join(table.name for table in load_all_tables().sorted_tables)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
     try:

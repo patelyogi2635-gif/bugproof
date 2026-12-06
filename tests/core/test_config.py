@@ -1,3 +1,4 @@
+import os
 import tomllib
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings
+from tests.conftest import is_stray_env, stray_env_names
 
 
 def test_defaults_load_without_env_file() -> None:
@@ -56,3 +58,36 @@ def test_app_version_matches_pyproject() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert Settings.model_fields["app_version"].default == pyproject["project"]["version"]
+
+
+@pytest.mark.parametrize(
+    ("name", "stray"),
+    [
+        ("BUGPROOF_RUN_DEDUPE_WINDOW_S", True),
+        ("bugproof_log_level", True),
+        ("BUGPROOF_TEST_DATABASE_URL", False),
+        ("HTTPS_PROXY", True),
+        ("http_proxy", True),
+        ("ALL_PROXY", True),
+        ("NO_PROXY", False),
+        ("PATH", False),
+        ("MY_BUGPROOF_X", False),
+    ],
+)
+def test_is_stray_env(name: str, stray: bool) -> None:
+    assert is_stray_env(name) is stray
+
+
+def test_tests_start_without_stray_variables() -> None:
+    assert stray_env_names(os.environ) == []
+    assert Settings.model_config["env_file"] is None
+
+
+def test_settings_ignore_a_dotenv_in_the_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("BUGPROOF_RUN_DEDUPE_WINDOW_S=0\nBUGPROOF_LOG_LEVEL=ERROR\n")
+    monkeypatch.chdir(tmp_path)
+
+    settings = Settings()
+
+    assert settings.run_dedupe_window_s == Settings.model_fields["run_dedupe_window_s"].default
+    assert settings.log_level == "INFO"
