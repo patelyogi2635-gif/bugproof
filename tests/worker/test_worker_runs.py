@@ -21,6 +21,8 @@ from app.repomap.repository import get_cached_map
 from app.repos.controller import run_git
 from app.runs.model import EventType, RunEvent, RunRecord, RunStatus
 from app.runs.repository import get_run, insert_run, list_events, runs
+from app.sandbox.model import BaselineStatus, SandboxReport, TestCaseResult, TestOutcome
+from app.sandbox.repository import get_baseline
 from app.worker.controller import claim_one, run_pipeline, run_worker
 from app.worker.model import PipelineResult
 
@@ -74,6 +76,23 @@ async def copy_fixture(run: RunRecord, workspace: Path, settings: Settings) -> N
     await asyncio.to_thread(marker.write_text, f"def run_{run.commit_sha[-8:]}():\n    return 1\n")
 
 
+async def fake_sandbox(run: RunRecord, workspace: Path, settings: Settings) -> SandboxReport:
+    assert (workspace / "pkg").is_dir()
+    return SandboxReport(
+        status=BaselineStatus.FAILED,
+        python="3.13",
+        image_id="sha256:fake",
+        container=f"fake-{run.id}",
+        total=2,
+        passed=1,
+        failed=1,
+        tests=[
+            TestCaseResult(nodeid="tests/test_a.py::test_ok", outcome=TestOutcome.PASSED),
+            TestCaseResult(nodeid="tests/test_a.py::test_bad", outcome=TestOutcome.FAILED, message="assert 1 == 2"),
+        ],
+    )
+
+
 def statuses_are(
     engine: AsyncEngine, settings: Settings, run_ids: list[UUID], wanted: set[RunStatus]
 ) -> Callable[[], Awaitable[bool]]:
@@ -113,7 +132,7 @@ def attempt_folders(settings: Settings, run_id: UUID) -> list[Path]:
 
 async def test_queued_run_goes_to_done_with_its_map(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
-    pipeline = partial(run_pipeline, clone=copy_fixture)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture)
 
     await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, [run.id], {RunStatus.DONE}))
 
@@ -131,9 +150,17 @@ async def test_queued_run_goes_to_done_with_its_map(db_engine: AsyncEngine, sett
         (EventType.STEP_FINISHED, "clone"),
         (EventType.STEP_STARTED, "map"),
         (EventType.STEP_FINISHED, "map"),
+        (EventType.STEP_STARTED, "baseline"),
+        (EventType.STEP_FINISHED, "baseline"),
         (EventType.MAP_READY, None),
+        (EventType.BASELINE_READY, "failed"),
         (EventType.STATUS_CHANGED, "done"),
     ]
+    async with transaction(db_engine, settings) as conn:
+        baseline = await get_baseline(conn, run.id)
+    assert baseline is not None and baseline.commit_sha == run.commit_sha
+    assert (baseline.report.status, baseline.report.total, baseline.report.failed) == (BaselineStatus.FAILED, 2, 1)
+    assert [case.outcome for case in baseline.report.tests] == [TestOutcome.PASSED, TestOutcome.FAILED]
     [folder] = attempt_folders(settings, run.id)
     assert folder.name.startswith("attempt-1-") and (folder / "repo" / "pkg").is_dir()
 
@@ -144,7 +171,7 @@ async def test_permanent_error_fails_and_removes_the_attempt_folder(db_engine: A
     async def broken_mapper(workspace: Path, settings: Settings) -> RepoMap:
         raise AppError(ErrorCode.REPO_MAP_FAILED, "Map failed")
 
-    pipeline = partial(run_pipeline, clone=copy_fixture, mapper=broken_mapper)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture, mapper=broken_mapper)
     await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, [run.id], {RunStatus.FAILED}))
 
     failed = await load(db_engine, settings, run.id)
@@ -168,7 +195,7 @@ async def test_transient_error_is_retried_in_a_new_folder(db_engine: AsyncEngine
             raise AppError(ErrorCode.UPSTREAM_FAILED, "GitHub hiccup")
         await copy_fixture(run, workspace, settings)
 
-    pipeline = partial(run_pipeline, clone=flaky_clone)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=flaky_clone)
     await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, [run.id], {RunStatus.DONE}))
 
     assert (await load(db_engine, settings, run.id)).attempts == 2
@@ -185,7 +212,7 @@ async def test_transient_error_out_of_attempts_fails(db_engine: AsyncEngine, set
     async def always_down(run: RunRecord, workspace: Path, settings: Settings) -> None:
         raise AppError(ErrorCode.UPSTREAM_FAILED, "GitHub down")
 
-    pipeline = partial(run_pipeline, clone=always_down)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=always_down)
     await drive(db_engine, limited, pipeline, statuses_are(db_engine, limited, [run.id], {RunStatus.FAILED}))
 
     failed = await load(db_engine, settings, run.id)
@@ -203,15 +230,16 @@ async def test_second_run_of_the_same_commit_uses_the_cached_map(db_engine: Asyn
         calls += 1
         return await map_repo(workspace, settings)
 
-    pipeline = partial(run_pipeline, clone=copy_fixture, mapper=counting_mapper)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture, mapper=counting_mapper)
     done = statuses_are(db_engine, settings, [first.id, second.id], {RunStatus.DONE})
     await drive(db_engine, one_at_a_time, pipeline, done)
 
     assert calls == 1
     cached_flags = []
     for run in (first, second):
-        finished = [e for e in await events_of(db_engine, settings, run.id) if e.type == EventType.STEP_FINISHED]
-        cached_flags.append(finished[-1].data["cached"])
+        history = await events_of(db_engine, settings, run.id)
+        [mapped] = [e for e in history if e.type == EventType.STEP_FINISHED and e.data["step"] == "map"]
+        cached_flags.append(mapped.data["cached"])
     assert sorted(cached_flags) == [False, True]
 
 
@@ -230,7 +258,7 @@ async def test_ten_concurrent_runs_stay_isolated(db_engine: AsyncEngine, setting
         finally:
             running -= 1
 
-    pipeline = partial(run_pipeline, clone=slow_copy)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=slow_copy)
     ids = [run.id for run in created]
     await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, ids, {RunStatus.DONE}))
 
@@ -257,7 +285,7 @@ async def test_crashed_worker_run_is_recovered_by_another_worker(db_engine: Asyn
     crashed = await claim_one(db_engine, settings, "crashed-worker")
     assert crashed is not None and crashed.id == run.id
 
-    pipeline = partial(run_pipeline, clone=copy_fixture)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture)
     await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, [run.id], {RunStatus.DONE}))
 
     done = await load(db_engine, settings, run.id)
@@ -271,7 +299,7 @@ async def test_crashed_worker_on_last_attempt_fails_as_worker_lost(db_engine: As
     single = settings.model_copy(update={"worker_max_attempts": 1})
     await claim_one(db_engine, single, "crashed-worker")
 
-    pipeline = partial(run_pipeline, clone=copy_fixture)
+    pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture)
     await drive(db_engine, single, pipeline, statuses_are(db_engine, single, [run.id], {RunStatus.FAILED}))
 
     failed = await load(db_engine, settings, run.id)
@@ -374,7 +402,13 @@ async def test_cancelled_attempt_keeps_its_folder_while_the_retry_uses_its_own(
     try:
         stop = asyncio.Event()
         worker = asyncio.create_task(
-            run_worker(db_engine, hasty, stop, partial(run_pipeline, clone=blocking_clone(release)), WORKER)
+            run_worker(
+                db_engine,
+                hasty,
+                stop,
+                partial(run_pipeline, sandbox=fake_sandbox, clone=blocking_clone(release)),
+                WORKER,
+            )
         )
 
         async def first_folder_made() -> bool:
@@ -386,7 +420,7 @@ async def test_cancelled_attempt_keeps_its_folder_while_the_retry_uses_its_own(
         assert (await load(db_engine, settings, run.id)).status == RunStatus.QUEUED
         [first] = attempt_folders(settings, run.id)
 
-        pipeline = partial(run_pipeline, clone=copy_fixture)
+        pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=copy_fixture)
         await drive(db_engine, settings, pipeline, statuses_are(db_engine, settings, [run.id], {RunStatus.DONE}))
 
         folders = attempt_folders(settings, run.id)
@@ -411,7 +445,7 @@ async def test_job_timeout_fails_but_keeps_the_folder_for_the_running_thread(
     release = threading.Event()
     quick = settings.model_copy(update={"clone_timeout_s": 0.1, "run_job_timeout_s": 0.3})
     try:
-        pipeline = partial(run_pipeline, clone=blocking_clone(release))
+        pipeline = partial(run_pipeline, sandbox=fake_sandbox, clone=blocking_clone(release))
         await drive(db_engine, quick, pipeline, statuses_are(db_engine, quick, [run.id], {RunStatus.FAILED}))
         failed = await load(db_engine, settings, run.id)
         assert failed.error_code == "run_timeout"
@@ -438,7 +472,7 @@ async def test_shutdown_kills_the_git_tree_of_a_cancelled_job(db_engine: AsyncEn
 
     stop = asyncio.Event()
     worker = asyncio.create_task(
-        run_worker(db_engine, hasty, stop, partial(run_pipeline, clone=slow_git_clone), WORKER)
+        run_worker(db_engine, hasty, stop, partial(run_pipeline, sandbox=fake_sandbox, clone=slow_git_clone), WORKER)
     )
 
     async def git_running() -> bool:

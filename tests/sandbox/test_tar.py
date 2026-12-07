@@ -3,12 +3,15 @@ import stat
 import tarfile
 import zipfile
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from app.core.config import Settings
-from app.core.errors import AppError
-from app.sandbox.controller import TAR_MTIME, build_repo_tar
+from app.core.errors import AppError, ErrorCode
+from app.sandbox import controller
+from app.sandbox.controller import TAR_MTIME, build_repo_tar, run_baseline
+from app.sandbox.model import BaselineStatus, SandboxInfo
 
 
 def make_repo(root: Path) -> Path:
@@ -98,7 +101,7 @@ def test_too_many_files_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(AppError) as caught:
         build_repo_tar(repo, tmp_path / "out.tar", settings)
-    assert caught.value.details == {"reason": "too_many_files"}
+    assert (caught.value.code, caught.value.details) == (ErrorCode.REPO_LIMIT_EXCEEDED, {"reason": "too_many_files"})
 
 
 def test_too_large_repo_is_refused(tmp_path: Path) -> None:
@@ -108,4 +111,24 @@ def test_too_large_repo_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(AppError) as caught:
         build_repo_tar(repo, tmp_path / "out.tar", settings)
-    assert caught.value.details == {"reason": "repo_too_large"}
+    assert (caught.value.code, caught.value.details) == (ErrorCode.REPO_LIMIT_EXCEEDED, {"reason": "repo_too_large"})
+
+
+async def test_oversized_repo_is_a_repo_outcome_and_never_starts_a_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(_env_file=None, workspace_root=tmp_path, sandbox_max_repo_mb=1)
+    repo = make_repo(tmp_path / "repo")
+    (repo / "big.bin").write_bytes(b"0" * (2 * 1024 * 1024))
+    info = SandboxInfo(image_id="sha256:" + "a" * 64, pythons=("3.12", "3.13"))
+
+    async def no_docker(*args: object, **kwargs: object) -> None:
+        raise AssertionError("docker must not be called")
+
+    monkeypatch.setattr(controller, "docker", no_docker)
+    monkeypatch.setattr(controller, "docker_control", no_docker)
+
+    report = await run_baseline(repo, tmp_path, uuid4(), "abc123", info, settings)
+
+    assert (report.status, report.reason) == (BaselineStatus.REPO_TOO_LARGE, "repo_too_large")
+    assert report.total == 0

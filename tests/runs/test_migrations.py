@@ -12,6 +12,7 @@ from sqlalchemy.pool import NullPool
 
 from app.core.db import build_alembic_config, load_all_tables, migration_head
 from app.runs.model import FindingStatus, RunStatus
+from app.sandbox.model import BaselineStatus
 
 SHA = "a" * 40
 
@@ -130,3 +131,41 @@ async def test_run_checks_reject_bad_values(db_engine: AsyncEngine, column: str,
                 ),
                 values,
             )
+
+
+INSERT_RUN = text(
+    "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha) "
+    "VALUES (gen_random_uuid(), 'a/b', 'https://github.com/a/b', 'main', :sha) RETURNING id"
+)
+INSERT_BASELINE = text(
+    "INSERT INTO run_baselines (run_id, commit_sha, status, image_id, total, passed, failed, errors, skipped, report) "
+    "VALUES (:run_id, :sha, :status, 'sha256:x', :total, 0, 0, 0, 0, '{}'::jsonb)"
+)
+
+
+@pytest.mark.parametrize("status", list(BaselineStatus))
+async def test_baseline_status_check_accepts_every_enum_value(db_engine: AsyncEngine, status: BaselineStatus) -> None:
+    async with db_engine.begin() as conn:
+        run_id = (await conn.execute(INSERT_RUN, {"sha": SHA})).scalar_one()
+        await conn.execute(INSERT_BASELINE, {"run_id": run_id, "sha": SHA, "status": status.value, "total": 0})
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("status", "maybe"), ("sha", "XYZ"), ("total", -1)], ids=["status", "sha", "count"]
+)
+async def test_baseline_checks_reject_bad_values(db_engine: AsyncEngine, column: str, value: object) -> None:
+    async with db_engine.begin() as conn:
+        run_id = (await conn.execute(INSERT_RUN, {"sha": SHA})).scalar_one()
+    values = {"run_id": run_id, "sha": SHA, "status": "passed", "total": 0, column: value}
+    with pytest.raises(IntegrityError):
+        async with db_engine.begin() as conn:
+            await conn.execute(INSERT_BASELINE, values)
+
+
+async def test_deleting_a_run_deletes_its_baseline(db_engine: AsyncEngine) -> None:
+    async with db_engine.begin() as conn:
+        run_id = (await conn.execute(INSERT_RUN, {"sha": SHA})).scalar_one()
+        await conn.execute(INSERT_BASELINE, {"run_id": run_id, "sha": SHA, "status": "passed", "total": 0})
+        await conn.execute(text("DELETE FROM runs WHERE id = :run_id"), {"run_id": run_id})
+        remaining = (await conn.execute(text("SELECT count(*) FROM run_baselines"))).scalar_one()
+    assert remaining == 0

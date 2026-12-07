@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
+from app.core.db import migration_head
 from app.main import create_app, lifespan
 from app.repos.routers import get_github_client
 from tests.core.test_errors import assert_error_shape
@@ -70,7 +71,7 @@ async def test_liveness_stays_up_when_database_is_down(down_api: AsyncClient) ->
 async def test_lifespan_without_database_url_starts_without_engine(app: FastAPI) -> None:
     async with lifespan(app):
         assert app.state.engine is None
-        assert app.state.migration_head == "0002"
+        assert app.state.migration_head == migration_head()
 
 
 async def test_lifespan_builds_and_disposes_engine(tmp_path: Path) -> None:

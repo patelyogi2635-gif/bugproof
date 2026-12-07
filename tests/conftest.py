@@ -18,6 +18,9 @@ from app.core.db import build_alembic_config, build_engine, load_all_tables
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import get_request_id
 from app.main import create_app
+from app.sandbox.controller import check_sandbox_ready
+from app.sandbox.model import SandboxInfo
+from tests.sandbox.docker_helpers import small_settings
 
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
@@ -144,6 +147,24 @@ def migrated_database_url() -> str:
     asyncio.run(reset_schema(url))
     command.upgrade(build_alembic_config(url), "head")
     return url
+
+
+@pytest.fixture(scope="session")
+def sandbox_info(tmp_path_factory: pytest.TempPathFactory) -> SandboxInfo:
+    """Check once per session that Docker, the sandbox image and the install network are ready; fail clearly if not.
+
+    Tests that use this fixture are marked ``docker`` automatically.
+    """
+    settings = small_settings(tmp_path_factory.mktemp("sandbox-check"))
+    try:
+        return asyncio.run(check_sandbox_ready(settings))
+    except AppError as exc:
+        pytest.fail(
+            f"Sandbox not ready ({exc.details.get('reason')}): {exc.message}. Start Docker, build the image with "
+            "'docker build -t bugproof-sandbox:1 docker/sandbox', start the proxy with "
+            "'docker compose up -d egress-proxy', or skip these tests with -m \"not docker\".",
+            pytrace=False,
+        )
 
 
 @pytest.fixture

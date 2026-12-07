@@ -1,4 +1,6 @@
+from datetime import datetime
 from enum import StrEnum
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +19,7 @@ class BaselineStatus(StrEnum):
     REPORT_TOO_LARGE = "report_too_large"
     PYTEST_ERROR = "pytest_error"
     UNSUPPORTED_PYTHON = "unsupported_python"
+    REPO_TOO_LARGE = "repo_too_large"
 
 
 class TestOutcome(StrEnum):
@@ -89,12 +92,14 @@ class ContainerInfo(BaseModel):
     name: str
     run_id: str | None = None
     created_epoch: int | None = None
+    attempt: str | None = None
 
 
 class SandboxReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     status: BaselineStatus
+    reason: str | None = None
     python: str | None = None
     image_id: str
     container: str
@@ -114,3 +119,13 @@ class SandboxReport(BaseModel):
     skipped: int = Field(default=0, ge=0)
     tests: list[TestCaseResult] = Field(default_factory=list)
     tests_truncated: bool = False
+
+
+class StoredBaseline(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    run_id: UUID
+    commit_sha: str
+    report: SandboxReport
+    created_at: datetime
+    updated_at: datetime

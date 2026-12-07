@@ -14,8 +14,16 @@ from app.sandbox.controller import (
     parse_image_info,
     parse_oom_kills,
     plan_container_cleanup,
+    trim_for_storage,
 )
-from app.sandbox.model import ContainerInfo, InstallPlan
+from app.sandbox.model import (
+    BaselineStatus,
+    ContainerInfo,
+    InstallPlan,
+    SandboxReport,
+    TestCaseResult,
+    TestOutcome,
+)
 
 NOW = 1_700_000_000
 PLAN_WITH_NETWORK = InstallPlan(python="3.13", venv_argv=["uv"], install_argv=["uv", "pip", "install", "."])
@@ -23,12 +31,42 @@ PLAN_OFFLINE = InstallPlan(python="3.13", venv_argv=["uv"])
 
 
 def test_parse_container_lines() -> None:
-    text = "bugproof-sbx-a-1\trun-a\t1700000000\nbugproof-sbx-b-2\t\tnot-a-number\nother-container\tx\t1\n"
+    text = (
+        "bugproof-sbx-a-1\trun-a\t1700000000\tff01\n"
+        "bugproof-sbx-b-2\t\tnot-a-number\t\n"
+        "bugproof-sbx-c-3\trun-c\t5\n"
+        "other-container\tx\t1\tab\n"
+    )
 
     assert parse_container_lines(text) == [
-        ContainerInfo(name="bugproof-sbx-a-1", run_id="run-a", created_epoch=1_700_000_000),
-        ContainerInfo(name="bugproof-sbx-b-2", run_id=None, created_epoch=None),
+        ContainerInfo(name="bugproof-sbx-a-1", run_id="run-a", created_epoch=1_700_000_000, attempt="ff01"),
+        ContainerInfo(name="bugproof-sbx-b-2", run_id=None, created_epoch=None, attempt=None),
+        ContainerInfo(name="bugproof-sbx-c-3", run_id="run-c", created_epoch=5, attempt=None),
     ]
+
+
+def report_with(outcomes: list[TestOutcome]) -> SandboxReport:
+    tests = [TestCaseResult(nodeid=f"t{index}", outcome=outcome) for index, outcome in enumerate(outcomes)]
+    return SandboxReport(
+        status=BaselineStatus.FAILED, image_id="sha256:x", container="c", total=len(tests), tests=tests
+    )
+
+
+def test_trim_keeps_failures_first_in_original_order() -> None:
+    p, f, e, s = TestOutcome.PASSED, TestOutcome.FAILED, TestOutcome.ERROR, TestOutcome.SKIPPED
+    report = report_with([p, p, f, s, p, e, p])
+
+    trimmed = trim_for_storage(report, 3)
+
+    assert [case.nodeid for case in trimmed.tests] == ["t2", "t3", "t5"]
+    assert trimmed.tests_truncated
+    assert trimmed.total == 7
+
+
+def test_trim_leaves_a_small_report_alone() -> None:
+    report = report_with([TestOutcome.PASSED, TestOutcome.FAILED])
+
+    assert trim_for_storage(report, 2) is report
 
 
 def test_cleanup_removes_old_and_unlabelled_containers_only(settings: Settings) -> None:

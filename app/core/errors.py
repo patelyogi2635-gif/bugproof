@@ -46,6 +46,7 @@ class ErrorCode(StrEnum):
     RUN_TIMEOUT = "run_timeout"
     LEASE_LOST = "lease_lost"
     MAP_NOT_READY = "map_not_ready"
+    BASELINE_NOT_READY = "baseline_not_ready"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -75,6 +76,7 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.RUN_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
     ErrorCode.LEASE_LOST: HTTPStatus.CONFLICT,
     ErrorCode.MAP_NOT_READY: HTTPStatus.CONFLICT,
+    ErrorCode.BASELINE_NOT_READY: HTTPStatus.CONFLICT,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

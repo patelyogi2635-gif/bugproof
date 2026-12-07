@@ -55,6 +55,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 - Install: `uv sync`
 - Run API: `uv run uvicorn app.main:create_app --factory --reload`
 - Postgres: `docker compose up -d postgres`, then `uv run alembic upgrade head`
+- Worker: `uv run python -m app.worker` (needs Postgres, Docker, the sandbox image and `egress-proxy`; exits with code 2 when the sandbox is not ready)
 - Sandbox: `docker build -t bugproof-sandbox:1 docker/sandbox` and `docker compose up -d egress-proxy`; dev CLI `uv run python -m app.sandbox <repo folder> [--json]` or `--sweep`
 - Tests: `uv run pytest -m "not network"` (DB tests need `$env:BUGPROOF_TEST_DATABASE_URL` pointing at the `bugproof_test` database; Docker tests need the sandbox image and the egress proxy; without Docker use `-m "not network and not db and not docker"`)
 - Junk-settings check (as in CI): `uv run python -m scripts.run_with_junk_settings -m "not network and not db and not docker"`

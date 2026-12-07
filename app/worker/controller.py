@@ -31,6 +31,9 @@ from app.runs.repository import (
     lock_expired_runs,
     requeue_run,
 )
+from app.sandbox.controller import is_too_old, list_sandbox_containers, remove_container, run_baseline, trim_for_storage
+from app.sandbox.model import ContainerInfo, SandboxInfo, SandboxReport
+from app.sandbox.repository import upsert_baseline
 from app.worker.model import (
     AttemptFolder,
     JobOutcome,
@@ -46,7 +49,13 @@ logger = logging.getLogger(__name__)
 GITHUB_CLONE_URL = "https://github.com/{full_name}.git"
 FULL_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 TRANSIENT_CODES = frozenset(
-    {ErrorCode.GITHUB_RATE_LIMITED, ErrorCode.UPSTREAM_FAILED, ErrorCode.DB_UNAVAILABLE, ErrorCode.SERVER_BUSY}
+    {
+        ErrorCode.GITHUB_RATE_LIMITED,
+        ErrorCode.UPSTREAM_FAILED,
+        ErrorCode.DB_UNAVAILABLE,
+        ErrorCode.SERVER_BUSY,
+        ErrorCode.SANDBOX_UNAVAILABLE,
+    }
 )
 PERMANENT_CLONE_REASONS = frozenset({"git_missing", "sha_mismatch", "exists", "invalid_repo_name"})
 POLL_JITTER = (0.8, 1.2)
@@ -59,6 +68,8 @@ Renewer = Callable[[], Awaitable[bool]]
 Cloner = Callable[[RunRecord, Path, Settings], Awaitable[None]]
 Mapper = Callable[[Path, Settings], Awaitable[RepoMap]]
 Pipeline = Callable[[RunRecord, Path, AsyncEngine, Settings], Awaitable[PipelineResult]]
+Sandbox = Callable[[RunRecord, Path, Settings], Awaitable[SandboxReport]]
+ContainerSweeper = Callable[[AsyncEngine, Settings], Awaitable[int]]
 
 
 def build_worker_id() -> str:
@@ -341,26 +352,74 @@ async def load_or_build_map(
     )
 
 
+def make_sandbox(info: SandboxInfo) -> Sandbox:
+    """Build the real baseline step for a checked sandbox image.
+
+    The container is named after the run and the full lease token, so the container sweeper can tell the current
+    attempt's container from an older one. The repository tar file goes into the attempt folder, next to the checkout.
+
+    Args:
+        info: Result of ``check_sandbox_ready`` at worker start.
+
+    Returns:
+        Async function that runs the baseline of a claimed run.
+    """
+
+    async def sandbox(run: RunRecord, workspace: Path, settings: Settings) -> SandboxReport:
+        if run.lease_token is None:
+            raise ValueError("the sandbox step needs a claimed run")
+        return await run_baseline(workspace, workspace.parent, run.id, run.lease_token.hex, info, settings)
+
+    return sandbox
+
+
+def baseline_summary(report: SandboxReport) -> dict:
+    """Small event payload describing a baseline.
+
+    Args:
+        report: Baseline report.
+
+    Returns:
+        Status, Python line and counts; never test output.
+    """
+    return {
+        "status": report.status.value,
+        "python": report.python,
+        "total": report.total,
+        "passed": report.passed,
+        "failed": report.failed,
+        "errors": report.errors,
+        "skipped": report.skipped,
+    }
+
+
 async def run_pipeline(
     run: RunRecord,
     workspace: Path,
     engine: AsyncEngine,
     settings: Settings,
+    *,
+    sandbox: Sandbox,
     clone: Cloner = clone_commit,
     mapper: Mapper = map_repo,
 ) -> PipelineResult:
-    """Phase 3b pipeline: clone the pinned commit, then load or build its repo map.
+    """Pipeline: clone the pinned commit, load or build its repo map, then take the test baseline in the sandbox.
+
+    A failing install or failing tests describe the repository, so they end in a report, not an error. Only sandbox
+    infrastructure problems raise (``SANDBOX_UNAVAILABLE`` is retried, ``SANDBOX_FAILED`` fails the run).
 
     Args:
         run: Claimed run.
         workspace: Fresh folder for this attempt's checkout.
         engine: Shared engine.
         settings: Application settings.
+        sandbox: Baseline step (``make_sandbox(info)``; a fake in tests). Required, so no pipeline skips it by
+            accident.
         clone: Clone step (replaceable in tests).
         mapper: Map builder (replaceable in tests).
 
     Returns:
-        The repo map cache key for the run.
+        The repo map cache key and the baseline, trimmed for storage.
 
     Raises:
         AppError: From any step; LEASE_LOST when the lease moved on between steps.
@@ -373,7 +432,21 @@ async def run_pipeline(
     await emit(
         engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.MAP.value, "cached": result.map_cached}
     )
-    return result
+    await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.BASELINE.value})
+    report = await sandbox(run, workspace, settings)
+    await emit(
+        engine,
+        run,
+        settings,
+        EventType.STEP_FINISHED,
+        {
+            "step": PipelineStep.BASELINE.value,
+            **baseline_summary(report),
+            "install_s": round(report.install_duration_s, 1),
+            "test_s": round(report.test_duration_s, 1),
+        },
+    )
+    return result.model_copy(update={"baseline": trim_for_storage(report, settings.baseline_max_stored_tests)})
 
 
 async def run_attempt(
@@ -411,7 +484,10 @@ async def run_attempt(
 async def finish_job(
     engine: AsyncEngine, run: RunRecord, settings: Settings, outcome: JobOutcome, result: PipelineResult | None
 ) -> RunRecord | None:
-    """Write the attempt's outcome and its events in one fenced transaction.
+    """Write the attempt's outcome, its baseline and its events in one fenced transaction.
+
+    The baseline is stored only after ``complete_run`` matched our lease, so a worker that lost its lease can never
+    store one.
 
     Args:
         engine: Shared engine.
@@ -438,6 +514,9 @@ async def finish_job(
                     EventType.MAP_READY,
                     {"schema_version": result.map_schema_version, "cached": result.map_cached},
                 )
+                if result.baseline is not None:
+                    await upsert_baseline(conn, run.id, run.commit_sha, result.baseline)
+                    await append_event(conn, run.id, EventType.BASELINE_READY, baseline_summary(result.baseline))
                 await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.DONE.value})
             return record
         if outcome.kind == OutcomeKind.RETRY:
@@ -757,6 +836,83 @@ async def cleanup_workspaces(engine: AsyncEngine, settings: Settings) -> int:
     return removed
 
 
+def container_run_id(container: ContainerInfo) -> UUID | None:
+    """Read the run ID label of a sandbox container.
+
+    Args:
+        container: Labelled container.
+
+    Returns:
+        The run ID, or None when the label is missing or not a UUID.
+    """
+    try:
+        return UUID(container.run_id) if container.run_id else None
+    except ValueError:
+        return None
+
+
+def plan_container_removals(
+    containers: list[ContainerInfo], runs_by_id: dict[UUID, RunRecord], now_epoch: int, settings: Settings
+) -> list[str]:
+    """Choose which sandbox containers to remove, using what the database knows about their runs.
+
+    Rules: a container whose run is finished, waiting in the queue, or running under another attempt (lease token)
+    is an orphan and goes now. The container of the attempt that holds the lease stays. A container whose run is not
+    in this database (another environment or the test suite on the same Docker host) only goes when it is older than
+    ``sandbox_container_max_age_s``; that age limit also applies to every other container as a safety net.
+
+    Call this with runs loaded *after* the containers were listed: a container only exists once its run was claimed,
+    so a run seen afterwards is at least that far along and a current container is never mistaken for an orphan.
+
+    Args:
+        containers: Labelled sandbox containers.
+        runs_by_id: Their runs from the database.
+        now_epoch: Current time in seconds since the epoch.
+        settings: Application settings (``sandbox_container_max_age_s``).
+
+    Returns:
+        Names of the containers to remove.
+    """
+    doomed: list[str] = []
+    for container in containers:
+        run_id = container_run_id(container)
+        run = runs_by_id.get(run_id) if run_id is not None else None
+        if is_too_old(container, now_epoch, settings):
+            doomed.append(container.name)
+        elif run is None:
+            continue
+        elif run.status != RunStatus.RUNNING or run.lease_token is None or container.attempt != run.lease_token.hex:
+            doomed.append(container.name)
+    return doomed
+
+
+async def sweep_sandbox_containers(engine: AsyncEngine, settings: Settings) -> int:
+    """Remove sandbox containers left behind by crashed or cancelled attempts (``plan_container_removals``).
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+
+    Returns:
+        Number of containers removed.
+
+    Raises:
+        AppError: SANDBOX_UNAVAILABLE or SANDBOX_FAILED from docker; DB_UNAVAILABLE.
+    """
+    containers = await list_sandbox_containers(settings)
+    if not containers:
+        return 0
+    run_ids = [run_id for run_id in map(container_run_id, containers) if run_id is not None]
+    async with transaction(engine, settings) as conn:
+        runs_by_id = await get_run_statuses(conn, run_ids)
+    removed = 0
+    for name in plan_container_removals(containers, runs_by_id, int(time.time()), settings):
+        removed += await remove_container(name, settings)
+    if removed:
+        logger.warning("sandbox_containers_swept", extra={"count": removed})
+    return removed
+
+
 async def wait_for_wakeup(stop: asyncio.Event, jobs: set[asyncio.Task], wait_s: float) -> None:
     """Sleep until the timeout, a stop request or a finished job (a free slot), whichever comes first.
 
@@ -777,10 +933,12 @@ async def run_worker(
     engine: AsyncEngine,
     settings: Settings,
     stop: asyncio.Event,
-    pipeline: Pipeline = run_pipeline,
+    pipeline: Pipeline,
     worker_id: str | None = None,
+    container_sweeper: ContainerSweeper | None = None,
 ) -> None:
-    """Main worker loop: claim due runs up to ``worker_max_jobs``, sweep expired leases, shut down gracefully.
+    """Main worker loop: claim due runs up to ``worker_max_jobs``, sweep expired leases and leftover sandbox
+    containers, shut down gracefully.
 
     On ``stop``: no more claims; running jobs get ``worker_shutdown_grace_s`` to finish; the rest are cancelled and
     released back to the queue without using up an attempt.
@@ -789,14 +947,17 @@ async def run_worker(
         engine: Shared engine.
         settings: Application settings.
         stop: Set to request a graceful shutdown.
-        pipeline: Pipeline each job runs (replaceable in tests).
+        pipeline: Pipeline each job runs (``partial(run_pipeline, sandbox=...)``; fakes in tests).
         worker_id: Name for leases and logs; generated when omitted.
+        container_sweeper: Removes orphaned sandbox containers every ``sandbox_sweep_interval_s``
+            (``sweep_sandbox_containers``); None turns it off, for tests without Docker.
     """
     worker_id = worker_id or build_worker_id()
     jobs: set[asyncio.Task] = set()
     abort = asyncio.Event()
     next_sweep = time.monotonic()
     next_cleanup = time.monotonic()
+    next_container_sweep = time.monotonic()
     while not stop.is_set():
         if time.monotonic() >= next_sweep:
             next_sweep = time.monotonic() + settings.worker_sweep_interval_s
@@ -810,6 +971,14 @@ async def run_worker(
                 await cleanup_workspaces(engine, settings)
             except AppError as exc:
                 logger.warning("workspace_cleanup_failed", extra={"code": exc.code.value})
+        if container_sweeper is not None and time.monotonic() >= next_container_sweep:
+            next_container_sweep = time.monotonic() + settings.sandbox_sweep_interval_s
+            try:
+                await container_sweeper(engine, settings)
+            except AppError as exc:
+                logger.warning(
+                    "container_sweep_failed", extra={"code": exc.code.value, "reason": exc.details.get("reason")}
+                )
         claimed = None
         if len(jobs) < settings.worker_max_jobs:
             claimed_at = time.monotonic()

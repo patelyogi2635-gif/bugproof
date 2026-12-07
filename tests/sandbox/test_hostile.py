@@ -6,11 +6,8 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.core.config import Settings
-from app.core.errors import AppError
 from app.sandbox.controller import (
-    LABEL_RUN_ID,
     build_create_args,
-    check_sandbox_ready,
     container_labels,
     container_name,
     docker_control,
@@ -19,20 +16,9 @@ from app.sandbox.controller import (
     sweep_containers,
 )
 from app.sandbox.model import BaselineStatus, SandboxInfo, SandboxReport
+from tests.sandbox.docker_helpers import SANDBOX_FIXTURES, containers_of, small_settings
 
-FIXTURES = Path(__file__).parent / "fixtures"
 HOST_SENTINEL_VALUE = "bugproof-host-sentinel-7f3a"
-SMALL_LIMITS = {
-    "sandbox_memory_mb": 512,
-    "sandbox_work_mb": 256,
-    "sandbox_tmp_mb": 32,
-    "sandbox_shm_mb": 16,
-    "sandbox_max_repo_mb": 50,
-    "sandbox_pids_limit": 128,
-    "sandbox_per_test_timeout_s": 3,
-    "sandbox_test_timeout_s": 25,
-    "sandbox_install_timeout_s": 180,
-}
 CLEAN_PASS = {
     "passing",
     "fork_bomb",
@@ -65,55 +51,9 @@ CANCEL_WAIT_S = 30.0
 POLL_S = 0.5
 
 
-def small_settings(workspace: Path, **overrides: object) -> Settings:
-    """Build Settings with small sandbox limits so hostile fixtures hit them quickly.
-
-    Args:
-        workspace: Workspace root.
-        **overrides: Extra or replaced settings.
-
-    Returns:
-        Settings for the Docker tests.
-    """
-    return Settings(_env_file=None, workspace_root=workspace, **{**SMALL_LIMITS, **overrides})
-
-
-@pytest.fixture(scope="session")
-def sandbox_info(tmp_path_factory: pytest.TempPathFactory) -> SandboxInfo:
-    """Check once per session that Docker, the sandbox image and the install network are ready; fail clearly if not."""
-    settings = small_settings(tmp_path_factory.mktemp("sandbox-check"))
-    try:
-        return asyncio.run(check_sandbox_ready(settings))
-    except AppError as exc:
-        pytest.fail(
-            f"Sandbox not ready ({exc.details.get('reason')}): {exc.message}. Start Docker, build the image with "
-            "'docker build -t bugproof-sandbox:1 docker/sandbox', start the proxy with "
-            "'docker compose up -d egress-proxy', or skip these tests with -m \"not docker\".",
-            pytrace=False,
-        )
-
-
 @pytest.fixture
 def sandbox_settings(sandbox_info: SandboxInfo, tmp_path: Path) -> Settings:
     return small_settings(tmp_path / "workspaces")
-
-
-async def containers_of(run_id: UUID, settings: Settings) -> list[str]:
-    """List the names of every container, running or not, that belongs to a run.
-
-    Args:
-        run_id: Run ID label value.
-        settings: Application settings.
-
-    Returns:
-        Container names.
-    """
-    output = await docker_control(
-        ["ps", "--all", "--filter", f"label={LABEL_RUN_ID}={run_id}", "--format", "{{.Names}}"],
-        settings,
-        "list_run_containers",
-    )
-    return output.split()
 
 
 async def baseline(
@@ -133,7 +73,7 @@ async def baseline(
     """
     run = run_id or uuid4()
     await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
-    report = await run_baseline(FIXTURES / fixture, work_dir, run, uuid4().hex[:8], info, settings)
+    report = await run_baseline(SANDBOX_FIXTURES / fixture, work_dir, run, uuid4().hex[:8], info, settings)
     return run, report
 
 

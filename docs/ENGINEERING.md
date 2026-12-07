@@ -91,7 +91,10 @@ async with transaction(engine, settings) as conn:
 - Steps must be safe to repeat (at-least-once): new folder per attempt, idempotent stores.
 - Time: lease expiry uses the database clock (`now()`); local deadlines use `time.monotonic()`, never wall-clock time.
 - Blocking work in a job runs through `asyncio.to_thread`; external processes go through `run_git`-style helpers that kill the whole process tree when the task is cancelled. Never leave a thread or process running after a job ends.
-- Tests drive `run_worker` with a fake pipeline (`partial(run_pipeline, clone=..., mapper=...)`) and short leases; a crash is simulated by a claim nobody renews.
+- The pipeline is clone, map, baseline. `run_pipeline` requires `sandbox=` (no default) and `run_worker` requires the pipeline, so nothing skips the baseline by accident; the real one is `partial(run_pipeline, sandbox=make_sandbox(info))` with `info` from the startup `check_sandbox_ready`.
+- A repo outcome (tests fail, install fails, timeout, OOM, too large) still ends the run `done` with a stored baseline. Only infrastructure errors fail or retry it: `SANDBOX_UNAVAILABLE` is retried, `SANDBOX_FAILED` fails.
+- Results that belong to a finished attempt (map key, baseline) are written in `finish_job`, after the fenced `complete_run` matched, in the same transaction.
+- Tests drive `run_worker` with a fake pipeline (`partial(run_pipeline, sandbox=fake, clone=..., mapper=...)`) and short leases; a crash is simulated by a claim nobody renews. Docker + DB tests (`tests/worker/test_worker_sandbox.py`) use the real sandbox and `container_sweeper=sweep_sandbox_containers`.
 
 ## Progress streaming (SSE)
 - `GET /runs/{id}/events`; events are numbered per run (`seq`) and that number is the SSE `id`, so `Last-Event-ID` replay is exact.
@@ -106,7 +109,8 @@ async with transaction(engine, settings) as conn:
 - Everything coming out of the container (exit codes, output, JUnit XML, files) is untrusted: cap it, parse it defensively (defusedxml), validate it with Pydantic, and let our own observations (timeout, OOM, exit code) win over the report.
 - Repo outcomes (tests failed, install failed, timeout, OOM) are a `BaselineStatus`, not an error. Errors are for our infrastructure: `SANDBOX_UNAVAILABLE` (transient) and `SANDBOX_FAILED` (permanent).
 - Setup: `docker build -t bugproof-sandbox:1 docker/sandbox` and `docker compose up -d egress-proxy`. Changing the image: edit `docker/sandbox/`, bump `sandbox_image_version` and the image label together, rebuild. Changing tool versions: edit `tools.in`, recompile `tools.lock` with `uv pip compile --universal --python-version 3.12 --generate-hashes`.
-- Dev CLI: `uv run python -m app.sandbox <repo folder> [--json]`; `--sweep` removes leftover sandbox containers.
+- Dev CLI: `uv run python -m app.sandbox <repo folder> [--json]`; `--sweep` removes leftover sandbox containers by age only. The worker's sweeper also uses run state (`plan_container_removals`).
+- Baselines are stored in `run_baselines` (`app/sandbox/repository.py`) as summary columns plus the full report as JSONB, trimmed by `trim_for_storage` (failures first). Read them through `get_baseline`, which validates the JSON back into `SandboxReport`.
 - Tests: pure logic in unit tests (no Docker). Hostile behaviour in `tests/sandbox/test_hostile.py` with fixture repos in `tests/sandbox/fixtures/`; tests using `sandbox_info` are marked `docker` automatically. A new hostile fixture needs the `/opt/bugproof/SANDBOX` guard at the top of each test module, and its test must assert that no container with its run label is left. Test file names must be unique across `tests/`.
 
 ## Agentic patterns used

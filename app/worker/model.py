@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.sandbox.model import SandboxReport
+
 
 class OutcomeKind(StrEnum):
     COMPLETE = "complete"
@@ -20,6 +22,7 @@ class LeaseEnd(StrEnum):
 class PipelineStep(StrEnum):
     CLONE = "clone"
     MAP = "map"
+    BASELINE = "baseline"
 
 
 class PipelineResult(BaseModel):
@@ -28,6 +31,7 @@ class PipelineResult(BaseModel):
     map_schema_version: int = Field(ge=1)
     map_config_hash: str = Field(min_length=1)
     map_cached: bool = False
+    baseline: SandboxReport | None = None
 
 
 class JobOutcome(BaseModel):

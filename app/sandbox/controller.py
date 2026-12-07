@@ -75,6 +75,7 @@ PYTEST_NO_TESTS = 5
 SIGKILL_EXIT_CODES = frozenset({137, -9})
 JUNIT_ROOT_TAGS = frozenset({"testsuites", "testsuite"})
 MAX_NODEID_CHARS = 500
+STORAGE_RANK = {TestOutcome.FAILED: 0, TestOutcome.ERROR: 0, TestOutcome.SKIPPED: 1, TestOutcome.PASSED: 2}
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 DAEMON_DOWN_MARKERS = (
     "cannot connect to the docker daemon",
@@ -781,13 +782,13 @@ def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings) -> int:
         Number of files packed.
 
     Raises:
-        AppError: SANDBOX_FAILED with reason ``repo_too_large`` or ``too_many_files``.
+        AppError: REPO_LIMIT_EXCEEDED with reason ``repo_too_large`` or ``too_many_files``.
     """
     files = iter_repo_files(repo_dir)
     if len(files) > settings.max_files:
-        raise AppError(ErrorCode.SANDBOX_FAILED, "Repository has too many files", {"reason": "too_many_files"})
+        raise AppError(ErrorCode.REPO_LIMIT_EXCEEDED, "Repository has too many files", {"reason": "too_many_files"})
     if sum(info.st_size for _, _, info in files) > settings.sandbox_max_repo_mb * MIB:
-        raise AppError(ErrorCode.SANDBOX_FAILED, "Repository is too large to test", {"reason": "repo_too_large"})
+        raise AppError(ErrorCode.REPO_LIMIT_EXCEEDED, "Repository is too large to test", {"reason": "repo_too_large"})
     with tarfile.open(dest, "w", format=tarfile.PAX_FORMAT) as tar:
         for path, relative, info in files:
             entry = tarfile.TarInfo(relative)
@@ -800,7 +801,7 @@ def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings) -> int:
 
 
 def parse_container_lines(text: str) -> list[ContainerInfo]:
-    """Parse ``docker ps`` output in our ``name<TAB>run_id<TAB>created`` format.
+    """Parse ``docker ps`` output in our ``name<TAB>run_id<TAB>created<TAB>attempt`` format.
 
     Args:
         text: Command output.
@@ -815,7 +816,8 @@ def parse_container_lines(text: str) -> list[ContainerInfo]:
             continue
         run_id = parts[1] if len(parts) > 1 and parts[1] else None
         created = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
-        containers.append(ContainerInfo(name=parts[0], run_id=run_id, created_epoch=created))
+        attempt = parts[3] if len(parts) > 3 and parts[3] else None
+        containers.append(ContainerInfo(name=parts[0], run_id=run_id, created_epoch=created, attempt=attempt))
     return containers
 
 
@@ -832,11 +834,23 @@ def plan_container_cleanup(containers: list[ContainerInfo], now_epoch: int, sett
     Returns:
         Names to remove.
     """
-    return [
-        container.name
-        for container in containers
-        if container.created_epoch is None or now_epoch - container.created_epoch > settings.sandbox_container_max_age_s
-    ]
+    return [container.name for container in containers if is_too_old(container, now_epoch, settings)]
+
+
+def is_too_old(container: ContainerInfo, now_epoch: int, settings: Settings) -> bool:
+    """Tell whether a sandbox container outlived ``sandbox_container_max_age_s`` (or has no readable age).
+
+    Args:
+        container: Labelled container.
+        now_epoch: Current time in seconds since the epoch.
+        settings: Application settings.
+
+    Returns:
+        True when it should be removed on age alone.
+    """
+    if container.created_epoch is None:
+        return True
+    return now_epoch - container.created_epoch > settings.sandbox_container_max_age_s
 
 
 def is_network_isolated(networks_json: str) -> bool:
@@ -1186,6 +1200,27 @@ async def fetch_junit(name: str, settings: Settings) -> JunitReport:
     return read_junit(result, settings)
 
 
+def trim_for_storage(report: SandboxReport, max_tests: int) -> SandboxReport:
+    """Cap the stored test cases, keeping failures and errors first, then skips, then passes.
+
+    The counts stay exact; only the per-test list is shortened. Failures matter most to the later phases, so they
+    are never dropped in favour of passing tests.
+
+    Args:
+        report: Baseline report.
+        max_tests: Most test cases to keep.
+
+    Returns:
+        The report itself when it fits, else a copy with fewer tests (original order kept) and
+        ``tests_truncated`` set.
+    """
+    if len(report.tests) <= max_tests:
+        return report
+    order = sorted(range(len(report.tests)), key=lambda index: (STORAGE_RANK[report.tests[index].outcome], index))
+    kept = sorted(order[:max_tests])
+    return report.model_copy(update={"tests": [report.tests[index] for index in kept], "tests_truncated": True})
+
+
 def combined_output(result: ProcessResult) -> str:
     """Join captured stdout and stderr for the report.
 
@@ -1312,7 +1347,13 @@ async def run_baseline(
     plan = await asyncio.to_thread(plan_install, repo_dir, python, settings)
     base["install_sources"] = plan.sources
     tar_path = work_dir / "sandbox-input.tar"
-    await asyncio.to_thread(build_repo_tar, repo_dir, tar_path, settings)
+    try:
+        await asyncio.to_thread(build_repo_tar, repo_dir, tar_path, settings)
+    except AppError as exc:
+        if exc.code != ErrorCode.REPO_LIMIT_EXCEEDED:
+            raise
+        logger.info("sandbox_skipped", extra={"reason": exc.details.get("reason")})
+        return SandboxReport(**base, status=BaselineStatus.REPO_TOO_LARGE, reason=exc.details.get("reason"))
     labels = container_labels(run_id, attempt, int(time.time()))
     logger.info("sandbox_started", extra={"container": name, "python": python, "network": plan.needs_network})
     try:
@@ -1340,7 +1381,8 @@ async def list_sandbox_containers(settings: Settings) -> list[ContainerInfo]:
     Raises:
         AppError: From ``docker_control``.
     """
-    template = SEPARATOR.join(["{{.Names}}", f'{{{{.Label "{LABEL_RUN_ID}"}}}}', f'{{{{.Label "{LABEL_CREATED}"}}}}'])
+    labels = [LABEL_RUN_ID, LABEL_CREATED, LABEL_ATTEMPT]
+    template = SEPARATOR.join(["{{.Names}}", *[f'{{{{.Label "{label}"}}}}' for label in labels]])
     output = await docker_control(
         ["ps", "--all", "--filter", f"label={LABEL_SANDBOX}=1", "--format", template], settings, "list_containers"
     )

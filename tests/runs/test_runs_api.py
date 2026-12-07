@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
-from app.core.db import transaction
+from app.core.db import migration_head, transaction
 from app.core.errors import AppError, ErrorCode
 from app.main import lifespan
 from app.repos.routers import get_github_client
@@ -258,7 +258,7 @@ async def test_ready_when_schema_is_at_head(api: AsyncClient) -> None:
     response = await api.get("/health/ready")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": "0002"}}
+    assert response.json() == {"status": "ready", "checks": {"database": "ok", "schema_revision": migration_head()}}
 
 
 async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> None:
@@ -266,7 +266,7 @@ async def test_ready_reports_outdated_schema(api: AsyncClient, app: FastAPI) -> 
 
     error = assert_error_shape(await api.get("/health/ready"), 503, "schema_outdated")
 
-    assert error["details"] == {"current": "0002", "expected": "9999"}
+    assert error["details"] == {"current": migration_head(), "expected": "9999"}
 
 
 async def test_reused_run_skips_the_tree_listing(api: AsyncClient, github_calls: list[httpx.Request]) -> None:
