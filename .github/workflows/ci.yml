@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   linux:
-    name: checks (ubuntu, with postgres)
+    name: checks (ubuntu, with postgres and docker sandbox)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17-alpine
@@ -33,6 +33,7 @@ jobs:
           --health-retries 10
     env:
       BUGPROOF_TEST_DATABASE_URL: postgresql+asyncpg://bugproof:ci_only_password@127.0.0.1:5432/bugproof_test
+      POSTGRES_PASSWORD: ci_only_password
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -51,11 +52,54 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      - name: Run tests (including database tests)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build sandbox image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/sandbox
+          tags: bugproof-sandbox:1
+          load: true
+          push: false
+          cache-from: type=gha,scope=sandbox
+          cache-to: type=gha,scope=sandbox,mode=max
+
+      - name: Start egress proxy and install network
+        run: |
+          docker compose up -d egress-proxy
+          for attempt in $(seq 1 30); do
+            if docker compose exec -T egress-proxy bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128'; then
+              echo "egress proxy is accepting connections"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker compose logs egress-proxy
+          exit 1
+
+      - name: Run tests (database and docker sandbox included)
         run: uv run pytest -m "not network"
 
+      - name: Tests with junk BUGPROOF_* settings
+        run: uv run python -m scripts.run_with_junk_settings -m "not network and not db and not docker"
+
+      - name: No sandbox containers left behind
+        if: always()
+        run: |
+          left=$(docker ps --all --filter label=bugproof.sandbox=1 --format '{{.Names}}')
+          if [ -n "$left" ]; then
+            echo "Sandbox containers left behind:"
+            echo "$left"
+            exit 1
+          fi
+
+      - name: Show egress proxy access log
+        if: failure()
+        run: docker compose exec -T egress-proxy cat /var/log/squid/access.log || true
+
   windows:
-    name: checks (windows, no database)
+    name: checks (windows, no database, no docker)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -76,5 +120,5 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      - name: Run tests (service containers only work on Linux runners)
-        run: uv run pytest -m "not network and not db"
+      - name: Run tests (service and Linux containers only work on Linux runners)
+        run: uv run pytest -m "not network and not db and not docker"

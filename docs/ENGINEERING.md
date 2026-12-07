@@ -30,7 +30,7 @@ class ErrorCode(str, Enum):
     GITHUB_RATE_LIMITED = "github_rate_limited"
     UPSTREAM_FAILED = "upstream_failed"
     CLONE_FAILED = "clone_failed"
-    SANDBOX_TIMEOUT = "sandbox_timeout"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
     LLM_UNAVAILABLE = "llm_unavailable"
 
 
@@ -97,6 +97,17 @@ async with transaction(engine, settings) as conn:
 - `GET /runs/{id}/events`; events are numbered per run (`seq`) and that number is the SSE `id`, so `Last-Event-ID` replay is exact.
 - A stream never holds a database connection between polls. Errors before the first byte use the normal error body; after it, an `event: error` frame.
 - Manual check: `curl.exe -N http://127.0.0.1:8000/runs/<id>/events`.
+
+## Sandbox (app/sandbox)
+- Every analyzed repo is hostile. Repo code runs only inside the sandbox container, never on the API or worker host; on the host we only read files to plan (`choose_python`, `plan_install`) and pack the tar.
+- Docker is driven through the CLI with `docker(...)` / `docker_control(...)`, which use `run_process` from `app/core/process.py`: clean env (no `BUGPROOF_*`), wall-clock timeout, head/tail-capped output. Never `subprocess.run(..., capture_output=True)` on repo-controlled output, never unbounded reads.
+- Killing the docker CLI does not stop the process in the container. Long execs pass `on_timeout=partial(remove_container_blocking, ...)`, and `run_baseline` removes the container in a shielded `finally`.
+- Build docker arguments only in pure functions (`build_create_args`, `build_exec_args`, `build_pytest_argv`) as lists, never shell strings. Do not add flags that weaken isolation; `test_args.py` fails on mounts, `--privileged`, `--cap-add`, `--env` from the host and similar.
+- Everything coming out of the container (exit codes, output, JUnit XML, files) is untrusted: cap it, parse it defensively (defusedxml), validate it with Pydantic, and let our own observations (timeout, OOM, exit code) win over the report.
+- Repo outcomes (tests failed, install failed, timeout, OOM) are a `BaselineStatus`, not an error. Errors are for our infrastructure: `SANDBOX_UNAVAILABLE` (transient) and `SANDBOX_FAILED` (permanent).
+- Setup: `docker build -t bugproof-sandbox:1 docker/sandbox` and `docker compose up -d egress-proxy`. Changing the image: edit `docker/sandbox/`, bump `sandbox_image_version` and the image label together, rebuild. Changing tool versions: edit `tools.in`, recompile `tools.lock` with `uv pip compile --universal --python-version 3.12 --generate-hashes`.
+- Dev CLI: `uv run python -m app.sandbox <repo folder> [--json]`; `--sweep` removes leftover sandbox containers.
+- Tests: pure logic in unit tests (no Docker). Hostile behaviour in `tests/sandbox/test_hostile.py` with fixture repos in `tests/sandbox/fixtures/`; tests using `sandbox_info` are marked `docker` automatically. A new hostile fixture needs the `/opt/bugproof/SANDBOX` guard at the top of each test module, and its test must assert that no container with its run label is left. Test file names must be unique across `tests/`.
 
 ## Agentic patterns used
 | Concept | Where |

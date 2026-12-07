@@ -6,13 +6,14 @@ Status: early development. See `docs/PHASES.md`.
 
 ## Run locally (Windows PowerShell)
 
-Needs Docker Desktop for Postgres.
+Needs Docker Desktop for Postgres and the test sandbox.
 
 ```powershell
 uv sync
 Copy-Item .env.example .env
-docker compose up -d postgres
+docker compose up -d postgres egress-proxy
 docker compose ps
+docker build -t bugproof-sandbox:1 docker/sandbox
 uv run alembic upgrade head
 uv run uvicorn app.main:create_app --factory --reload
 ```
@@ -34,4 +35,6 @@ $env:BUGPROOF_TEST_DATABASE_URL = "postgresql+asyncpg://bugproof:bugproof_dev_on
 uv run pytest -m "not network"
 ```
 
-Without Docker, skip the database tests: `uv run pytest -m "not network and not db"`.
+Docker tests need the sandbox image and the egress proxy (see above). Without Docker, skip database and sandbox tests: `uv run pytest -m "not network and not db and not docker"`.
+
+Run a repository's tests in the sandbox by hand: `uv run python -m app.sandbox <repo folder>` (`--json` for the full report, `--sweep` to remove leftover sandbox containers).

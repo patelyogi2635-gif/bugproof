@@ -23,6 +23,7 @@ SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
 TEST_DATABASE_SUFFIX = "_test"
 DB_FIXTURE = "migrated_database_url"
+DOCKER_FIXTURE = "sandbox_info"
 SETTINGS_ENV_PREFIX = "BUGPROOF_"
 KEPT_ENV = frozenset({TEST_DATABASE_URL_ENV})
 PROXY_ENV = frozenset({"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"})
@@ -83,14 +84,18 @@ def isolated_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Mark every test that uses the database with ``db``, before ``-m`` filtering runs.
+    """Mark tests that use the database with ``db`` and tests that use the sandbox with ``docker``, before ``-m``
+    filtering runs.
 
     Args:
         items: Collected tests.
     """
     for item in items:
-        if DB_FIXTURE in getattr(item, "fixturenames", ()):
+        fixtures = getattr(item, "fixturenames", ())
+        if DB_FIXTURE in fixtures:
             item.add_marker(pytest.mark.db)
+        if DOCKER_FIXTURE in fixtures:
+            item.add_marker(pytest.mark.docker)
 
 
 def read_test_database_url() -> str:

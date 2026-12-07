@@ -34,6 +34,8 @@ class ErrorCode(StrEnum):
     PATH_NOT_ALLOWED = "path_not_allowed"
     SERVER_BUSY = "server_busy"
     SANDBOX_TIMEOUT = "sandbox_timeout"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+    SANDBOX_FAILED = "sandbox_failed"
     LLM_UNAVAILABLE = "llm_unavailable"
     REPO_MAP_FAILED = "repo_map_failed"
     RUN_NOT_FOUND = "run_not_found"
@@ -61,6 +63,8 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.PATH_NOT_ALLOWED: HTTPStatus.FORBIDDEN,
     ErrorCode.SERVER_BUSY: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SANDBOX_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
+    ErrorCode.SANDBOX_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.SANDBOX_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
     ErrorCode.LLM_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.REPO_MAP_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
     ErrorCode.RUN_NOT_FOUND: HTTPStatus.NOT_FOUND,

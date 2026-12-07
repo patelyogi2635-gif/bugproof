@@ -17,7 +17,7 @@
 ## Components
 - API: FastAPI. Validates input, creates runs, streams progress with SSE, serves reports.
 - Worker: `python -m app.worker`, claims runs from a Postgres queue (`FOR UPDATE SKIP LOCKED`, leases, heartbeat, fencing, sweeper) and executes them; never runs repo code itself.
-- Sandbox: one Docker container per run, non-root, CPU / memory / pids limits, network off after dependency install, hard timeout, destroyed afterwards.
+- Sandbox (`app/sandbox`): one hardened Docker container per run attempt, driven through the docker CLI (decisions 65-77). Read-only root, all capabilities dropped, no-new-privileges, non-root, CPU / memory / pids / file / output limits, size-capped tmpfs only, no host mounts or host env (the repo goes in as a tar stream). Dependencies install through an allowlisting egress proxy (PyPI only) on an internal network; then the network is removed and leftover processes are killed before tests run. Hard timeouts; the container is always removed, and a label sweeper removes orphans.
 - Orchestration: LangGraph state graph with a Postgres checkpointer.
 - Agent tools (whitelist, all scoped to the repo folder): read_file, list_dir, search_code (ripgrep), run_tests, write_file. No general shell. Optionally exposed as an MCP server (FastMCP).
 - Storage: Postgres (runs, which are also the job queue; findings; events; repo map cache; checkpoints).
@@ -39,7 +39,7 @@
 | API | FastAPI + SSE | — |
 | Queue | Postgres `SKIP LOCKED` queue on the runs table (decision 50) | ARQ (maintenance-only), SAQ, Dramatiq, Celery, Procrastinate |
 | Database | PostgreSQL | MongoDB |
-| Sandbox | Docker SDK for Python | gVisor (runsc), Firecracker, self-hosted E2B |
+| Sandbox | Docker CLI via subprocess (decision 65), own image with baked Pythons, squid egress proxy | Docker SDK for Python, gVisor (runsc), Firecracker, self-hosted E2B |
 | Code understanding | tree-sitter + ripgrep | Qdrant embeddings later |
 | Static analysis | ruff, mypy, bandit, Semgrep CE, pip-audit, gitleaks | pyright, osv-scanner |
 | Testing | pytest, pytest-asyncio, pytest-timeout, coverage.py, Hypothesis, mutmut (evals) | — |

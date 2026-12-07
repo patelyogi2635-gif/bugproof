@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -7,6 +8,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ASYNCPG_URL_PREFIX = "postgresql+asyncpg://"
 HEARTBEATS_PER_LEASE = 3
+IMAGE_REF_PATTERN = r"^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9._-]{1,128})?$"
+IMAGE_ID_PATTERN = r"^sha256:[0-9a-f]{64}$"
+DOCKER_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+PYTHON_VERSION_PATTERN = re.compile(r"3\.[0-9]{1,2}")
 
 
 def heartbeat_interval_s(lease_s: float) -> float:
@@ -47,6 +52,7 @@ class Settings(BaseSettings):
     git_kill_timeout_s: float = Field(default=5.0, gt=0)
     server_busy_retry_after_s: int = Field(default=10, ge=1)
     git_stderr_max_chars: int = Field(default=500, gt=0)
+    git_output_max_bytes: int = Field(default=1024 * 1024, gt=0)
     workspace_root: Path = Path("workspaces")
     repomap_max_file_bytes: int = Field(default=256 * 1024, gt=0)
     repomap_max_files: int = Field(default=3000, gt=0)
@@ -116,6 +122,36 @@ class Settings(BaseSettings):
     sse_max_streams: int = Field(default=100, ge=1)
     sse_retry_ms: int = Field(default=2000, ge=100)
     map_api_max_budget: int = Field(default=16000, ge=0)
+    sandbox_docker_bin: str = Field(default="docker", min_length=1)
+    sandbox_image: str = Field(default="bugproof-sandbox:1", pattern=IMAGE_REF_PATTERN)
+    sandbox_image_id: str | None = Field(default=None, pattern=IMAGE_ID_PATTERN)
+    sandbox_image_version: str = Field(default="1", pattern=r"^[0-9]+$")
+    sandbox_runtime: str | None = Field(default=None, pattern=DOCKER_NAME_PATTERN)
+    sandbox_install_network: str = Field(default="bugproof-sandbox-install", pattern=DOCKER_NAME_PATTERN)
+    sandbox_proxy_url: str = Field(default="http://egress-proxy:3128", pattern=r"^http://[A-Za-z0-9.-]+:[0-9]{1,5}$")
+    sandbox_uid: int = Field(default=10001, ge=1000, le=65533)
+    sandbox_keeper_uid: int = Field(default=10002, ge=1000, le=65533)
+    sandbox_memory_mb: int = Field(default=2048, ge=128)
+    sandbox_cpus: float = Field(default=1.0, gt=0, le=64)
+    sandbox_pids_limit: int = Field(default=256, ge=16)
+    sandbox_nofile: int = Field(default=1024, ge=64)
+    sandbox_tmp_mb: int = Field(default=256, ge=8)
+    sandbox_work_mb: int = Field(default=1024, ge=32)
+    sandbox_shm_mb: int = Field(default=64, ge=1)
+    sandbox_max_repo_mb: int = Field(default=100, ge=1)
+    sandbox_install_timeout_s: float = Field(default=240.0, gt=0)
+    sandbox_test_timeout_s: float = Field(default=240.0, gt=0)
+    sandbox_per_test_timeout_s: float = Field(default=60.0, gt=0)
+    sandbox_control_timeout_s: float = Field(default=30.0, gt=0)
+    sandbox_output_head_bytes: int = Field(default=32 * 1024, ge=0)
+    sandbox_output_tail_bytes: int = Field(default=32 * 1024, ge=0)
+    sandbox_max_junit_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)
+    sandbox_max_testcases: int = Field(default=10_000, ge=1)
+    sandbox_max_message_chars: int = Field(default=2000, ge=100)
+    sandbox_max_config_bytes: int = Field(default=256 * 1024, ge=1024)
+    sandbox_python_versions: tuple[str, ...] = ("3.12", "3.13")
+    sandbox_default_python: str = "3.13"
+    sandbox_container_max_age_s: int = Field(default=1800, ge=60)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
@@ -136,6 +172,36 @@ class Settings(BaseSettings):
             raise ValueError("clone_timeout_s must be smaller than run_job_timeout_s")
         if heartbeat_interval_s(self.worker_lease_s) + self.worker_lease_safety_margin_s >= self.worker_lease_s:
             raise ValueError("worker_lease_s / 3 + worker_lease_safety_margin_s must be smaller than worker_lease_s")
+        return self
+
+    @model_validator(mode="after")
+    def check_sandbox_limits(self) -> "Settings":
+        """Reject sandbox settings that could not work together.
+
+        tmpfs pages count toward the container's memory limit, so the writable mounts must fit inside it with room
+        left for the tests. A test must time out before the whole test run does. The default Python must be one the
+        image provides, and the keeper process must run as a different user than the code it guards against.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When one of these rules is broken.
+        """
+        if self.sandbox_work_mb + self.sandbox_tmp_mb + self.sandbox_shm_mb >= self.sandbox_memory_mb:
+            raise ValueError("sandbox_work_mb + sandbox_tmp_mb + sandbox_shm_mb must be smaller than sandbox_memory_mb")
+        if self.sandbox_max_repo_mb >= self.sandbox_work_mb:
+            raise ValueError("sandbox_max_repo_mb must be smaller than sandbox_work_mb")
+        if self.sandbox_per_test_timeout_s >= self.sandbox_test_timeout_s:
+            raise ValueError("sandbox_per_test_timeout_s must be smaller than sandbox_test_timeout_s")
+        if self.sandbox_uid == self.sandbox_keeper_uid:
+            raise ValueError("sandbox_uid and sandbox_keeper_uid must differ")
+        if not self.sandbox_python_versions or any(
+            PYTHON_VERSION_PATTERN.fullmatch(version) is None for version in self.sandbox_python_versions
+        ):
+            raise ValueError("sandbox_python_versions must list versions like 3.13")
+        if self.sandbox_default_python not in self.sandbox_python_versions:
+            raise ValueError("sandbox_default_python must be one of sandbox_python_versions")
         return self
 
     @field_validator("log_level", mode="before")
