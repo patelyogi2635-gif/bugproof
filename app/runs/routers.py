@@ -10,13 +10,15 @@ from app.repos.routers import GitHubClientDep
 from app.runs.controller import (
     create_run,
     ensure_stream_capacity,
+    get_run_baseline,
     get_run_map,
     get_run_or_404,
     list_runs,
     resolve_start_seq,
     stream_run_events,
 )
-from app.runs.model import RunCreate, RunMapOut, RunOut, RunPage, RunStatus
+from app.runs.model import BaselineOut, RunCreate, RunMapOut, RunOut, RunPage, RunStatus
+from app.sandbox.model import TestOutcome
 
 router = APIRouter()
 
@@ -94,3 +96,14 @@ async def get_run_map_endpoint(
 ) -> RunMapOut:
     """Get the repo map of a finished run, plus a token-budgeted text rendering."""
     return await get_run_map(engine, run_id, budget, settings)
+
+
+@router.get("/{run_id}/baseline", response_model=BaselineOut)
+async def get_run_baseline_endpoint(
+    run_id: UUID,
+    engine: EngineDep,
+    settings: SettingsDep,
+    outcome: Annotated[TestOutcome | None, Query(description="Only test cases with this outcome.")] = None,
+) -> BaselineOut:
+    """Get the result of running the repository's own tests in the sandbox, before any change."""
+    return await get_run_baseline(engine, run_id, outcome, settings)

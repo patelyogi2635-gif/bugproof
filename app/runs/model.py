@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.repomap.model import RepoMap
+from app.sandbox.model import BaselineStatus, TestCaseResult
 
 
 class RunStatus(StrEnum):
@@ -30,6 +31,7 @@ class EventType(StrEnum):
     RETRY_SCHEDULED = "retry_scheduled"
     LEASE_EXPIRED = "lease_expired"
     MAP_READY = "map_ready"
+    BASELINE_READY = "baseline_ready"
 
 
 ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
@@ -115,3 +117,30 @@ class RunMapOut(BaseModel):
     estimated_tokens: int = Field(ge=0)
     rendered: str = Field(description="Token-budgeted text map, as the agents will see it.")
     map: RepoMap
+
+
+class BaselineOut(BaseModel):
+    run_id: UUID
+    commit_sha: str
+    status: BaselineStatus = Field(description="Repository outcome of installing and running its own tests.")
+    reason: str | None = Field(default=None, description="Why the baseline stopped early, when it did.")
+    python: str | None = None
+    image_id: str
+    install_sources: list[str]
+    install_exit_code: int | None = None
+    install_duration_s: float
+    install_output: str = Field(description="Start and end of the install output (capped).")
+    test_exit_code: int | None = None
+    test_duration_s: float
+    test_output: str = Field(description="Start and end of the pytest output (capped).")
+    output_bytes: int = Field(description="Total pytest output size, including what was cut.")
+    output_truncated: bool
+    total: int
+    passed: int
+    failed: int
+    errors: int
+    skipped: int
+    tests: list[TestCaseResult] = Field(description="Stored test cases, filtered by `outcome` when given.")
+    tests_truncated: bool = Field(description="True when more test cases ran than were stored.")
+    created_at: datetime
+    updated_at: datetime

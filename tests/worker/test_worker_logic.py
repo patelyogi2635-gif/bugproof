@@ -8,9 +8,10 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import Settings, heartbeat_interval_s
+from app.core.config import Settings, heartbeat_interval_s, pipeline_budget_s
 from app.core.errors import AppError, ErrorCode
 from app.runs.model import RunRecord, RunStatus
+from app.sandbox.model import ContainerInfo
 from app.worker.__main__ import install_signal_handlers, shutdown_signals
 from app.worker.controller import (
     attempt_dir,
@@ -19,6 +20,7 @@ from app.worker.controller import (
     is_retryable,
     keep_lease,
     no_thread_can_be_running,
+    plan_container_removals,
     read_retry_after,
     retry_delay,
     run_attempt,
@@ -64,6 +66,7 @@ def make_run(attempts: int = 1, leased: bool = True) -> RunRecord:
 def test_default_settings_respect_the_timeout_order() -> None:
     settings = Settings(_env_file=None)
     assert settings.clone_timeout_s < settings.run_job_timeout_s
+    assert pipeline_budget_s(settings) < settings.run_job_timeout_s
     assert (
         heartbeat_interval_s(settings.worker_lease_s) + settings.worker_lease_safety_margin_s < settings.worker_lease_s
     )
@@ -75,6 +78,8 @@ def test_default_settings_respect_the_timeout_order() -> None:
         {"clone_timeout_s": 600.0, "run_job_timeout_s": 600.0},
         {"clone_timeout_s": 700.0, "run_job_timeout_s": 600.0},
         {"worker_lease_s": 30.0, "worker_lease_safety_margin_s": 20.0},
+        {"run_job_timeout_s": 700.0},
+        {"sandbox_install_timeout_s": 500.0},
     ],
 )
 def test_unsafe_timeout_order_is_rejected(overrides: dict) -> None:
@@ -248,7 +253,7 @@ async def test_a_successful_renewal_after_errors_moves_the_deadline(tmp_path: Pa
 
 
 async def test_run_attempt_turns_the_job_timeout_into_run_timeout(tmp_path: Path) -> None:
-    settings = build(tmp_path, clone_timeout_s=0.05, run_job_timeout_s=0.1)
+    settings = build(tmp_path).model_copy(update={"clone_timeout_s": 0.05, "run_job_timeout_s": 0.1})
 
     async def slow(*_: object) -> PipelineResult:
         await asyncio.sleep(5)
@@ -286,3 +291,55 @@ async def test_first_signal_stops_gracefully_second_forces_exit() -> None:
     finally:
         for sig, previous in saved.items():
             signal.signal(sig, previous)
+
+
+NOW_EPOCH = 1_800_000_000
+
+
+def container_for(run: RunRecord | None, attempt: str | None, age_s: int = 10) -> ContainerInfo:
+    run_id = str(run.id) if run is not None else str(uuid4())
+    return ContainerInfo(name=f"bugproof-sbx-{run_id}", run_id=run_id, created_epoch=NOW_EPOCH - age_s, attempt=attempt)
+
+
+def test_container_of_the_current_attempt_is_kept(tmp_path: Path) -> None:
+    run = make_run()
+    container = container_for(run, run.lease_token.hex)
+
+    assert plan_container_removals([container], {run.id: run}, NOW_EPOCH, build(tmp_path)) == []
+
+
+@pytest.mark.parametrize("status", [RunStatus.DONE, RunStatus.FAILED, RunStatus.QUEUED])
+def test_container_of_a_run_that_is_not_running_is_removed(tmp_path: Path, status: RunStatus) -> None:
+    run = make_run().model_copy(update={"status": status, "lease_token": None, "lease_owner": None})
+    container = container_for(run, "ab" * 16)
+
+    assert plan_container_removals([container], {run.id: run}, NOW_EPOCH, build(tmp_path)) == [container.name]
+
+
+def test_container_of_an_older_attempt_is_removed(tmp_path: Path) -> None:
+    run = make_run()
+    container = container_for(run, uuid4().hex)
+
+    assert plan_container_removals([container], {run.id: run}, NOW_EPOCH, build(tmp_path)) == [container.name]
+
+
+def test_container_of_an_unknown_run_goes_only_when_old(tmp_path: Path) -> None:
+    settings = build(tmp_path)
+    fresh = container_for(None, "ab", age_s=10)
+    old = container_for(None, "ab", age_s=settings.sandbox_container_max_age_s + 1)
+    unlabelled = ContainerInfo(name="bugproof-sbx-x", run_id="not-a-uuid", created_epoch=NOW_EPOCH)
+
+    assert plan_container_removals([fresh, old, unlabelled], {}, NOW_EPOCH, settings) == [old.name]
+
+
+def test_age_limit_also_applies_to_the_current_attempt(tmp_path: Path) -> None:
+    settings = build(tmp_path)
+    run = make_run()
+    container = container_for(run, run.lease_token.hex, age_s=settings.sandbox_container_max_age_s + 1)
+
+    assert plan_container_removals([container], {run.id: run}, NOW_EPOCH, settings) == [container.name]
+
+
+def test_sandbox_unavailable_is_retried_and_sandbox_failed_is_not() -> None:
+    assert is_retryable(AppError(ErrorCode.SANDBOX_UNAVAILABLE, "down"))
+    assert not is_retryable(AppError(ErrorCode.SANDBOX_FAILED, "broken"))

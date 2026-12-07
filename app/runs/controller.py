@@ -22,6 +22,7 @@ from app.repos.controller import check_repo_tree, resolve_repo
 from app.runs.model import (
     ALLOWED_TRANSITIONS,
     TERMINAL_STATUSES,
+    BaselineOut,
     EventType,
     RunCreate,
     RunEvent,
@@ -43,6 +44,8 @@ from app.runs.repository import (
     run_lock_key,
     transition_status,
 )
+from app.sandbox.model import StoredBaseline, TestOutcome
+from app.sandbox.repository import get_baseline
 
 logger = logging.getLogger(__name__)
 
@@ -559,3 +562,58 @@ async def get_run_map(engine: AsyncEngine, run_id: UUID, budget: int | None, set
             ErrorCode.MAP_NOT_READY, "The stored repo map is gone; start a new run", {"reason": "map_missing"}
         )
     return await asyncio.to_thread(build_run_map, run, map_json, size, settings)
+
+
+def build_baseline_out(baseline: StoredBaseline, outcome: TestOutcome | None) -> BaselineOut:
+    """Shape a stored baseline for the API.
+
+    Args:
+        baseline: Stored baseline.
+        outcome: Keep only test cases with this outcome; all when None.
+
+    Returns:
+        BaselineOut. Counts always describe the whole run, not the filtered list.
+    """
+    report = baseline.report
+    tests = [case for case in report.tests if outcome is None or case.outcome == outcome]
+    fields = report.model_dump(exclude={"container", "tests"})
+    return BaselineOut(
+        **fields,
+        run_id=baseline.run_id,
+        commit_sha=baseline.commit_sha,
+        tests=tests,
+        created_at=baseline.created_at,
+        updated_at=baseline.updated_at,
+    )
+
+
+async def get_run_baseline(
+    engine: AsyncEngine, run_id: UUID, outcome: TestOutcome | None, settings: Settings
+) -> BaselineOut:
+    """Return the test baseline a run recorded in the sandbox.
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        outcome: Keep only test cases with this outcome; all when None.
+        settings: Application settings.
+
+    Returns:
+        BaselineOut.
+
+    Raises:
+        AppError: RUN_NOT_FOUND; BASELINE_NOT_READY (409) while the run has no baseline (queued, running, or failed
+            before the baseline).
+    """
+    async with transaction(engine, settings) as conn:
+        run = await get_run(conn, run_id)
+        if run is None:
+            raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
+        baseline = await get_baseline(conn, run_id)
+    if baseline is None:
+        raise AppError(
+            ErrorCode.BASELINE_NOT_READY,
+            "The run has no test baseline yet",
+            {"run_id": str(run_id), "status": run.status.value},
+        )
+    return build_baseline_out(baseline, outcome)

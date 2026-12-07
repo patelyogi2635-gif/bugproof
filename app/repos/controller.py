@@ -1,25 +1,20 @@
 import asyncio
-import ctypes
 import logging
 import os
 import random
 import re
 import shutil
-import signal
 import stat
-import subprocess
 import time
 from collections.abc import Callable
-from ctypes import wintypes
-from functools import cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from app.core.config import Settings
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
+from app.core.process import ProcessResult, capped_text, clean_env, run_process
 from app.repos.model import InspectionWarning, RepoInspection, RepoMetadata, RepoRef, ResolvedRepo, TreeStats
 
 logger = logging.getLogger(__name__)
@@ -45,9 +40,6 @@ GIT_ENV = {
     "GCM_INTERACTIVE": "never",
 }
 GIT_SAFE_CONFIG = ["-c", "core.symlinks=false", "-c", "protocol.file.allow=never", "-c", "core.autocrlf=false"]
-HIDDEN_ENV_PREFIX = "BUGPROOF_"
-PROCESS_SET_QUOTA = 0x0100
-PROCESS_TERMINATE = 0x0001
 DELETE_FUNCTIONS = (os.unlink, os.remove, os.rmdir)
 
 
@@ -579,190 +571,42 @@ def build_git_env() -> dict[str, str]:
     """Build the environment for git: the process environment without BugProof settings, plus safety flags.
 
     Returns:
-        Environment mapping for subprocess.run.
+        Environment mapping for the git process.
     """
-    inherited = {key: value for key, value in os.environ.items() if not key.upper().startswith(HIDDEN_ENV_PREFIX)}
-    return {**inherited, **GIT_ENV}
+    return clean_env(GIT_ENV)
 
 
-def git_process_options() -> dict[str, Any]:
-    """Start git in its own process group, so git and every helper it spawns can be killed together.
-
-    Returns:
-        ``creationflags=CREATE_NEW_PROCESS_GROUP`` on Windows, ``start_new_session=True`` elsewhere.
-    """
-    if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    return {"start_new_session": True}
-
-
-@cache
-def windows_kernel32() -> Any:
-    """Load kernel32 with exact handle types, so 64-bit handles are not truncated to 32-bit ints.
-
-    Returns:
-        The kernel32 library with the Job Object functions typed.
-    """
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.TerminateJobObject.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    return kernel32
-
-
-def create_kill_group(pid: int) -> int | None:
-    """On Windows, put a new process into its own Job Object.
-
-    Every process it starts later joins the same job, whatever its parent PID says (MSYS tools such as ``sh``
-    and ``sleep`` break the parent chain that ``taskkill /T`` follows), so ``TerminateJobObject`` kills them all.
+def git_failure(step: str, result: ProcessResult, settings: Settings) -> AppError:
+    """Turn a failed git command into the error the client sees; stderr is logged, never returned.
 
     Args:
-        pid: Process ID of the new git process.
+        step: Git subcommand.
+        result: Finished process.
+        settings: Application settings (``git_stderr_max_chars``).
 
     Returns:
-        The job handle, or None on other systems or when the job could not be set up (``taskkill`` is used then).
+        CLONE_FAILED with ``step`` and ``reason`` (timeout or exit_code) in the details.
     """
-    if os.name != "nt":
-        return None
-    kernel32 = windows_kernel32()
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        return None
-    process = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
-    assigned = bool(process) and bool(kernel32.AssignProcessToJobObject(job, process))
-    if process:
-        kernel32.CloseHandle(process)
-    if not assigned:
-        kernel32.CloseHandle(job)
-        logger.warning("job_object_unavailable", extra={"pid": pid, "error": ctypes.get_last_error()})
-        return None
-    return job
-
-
-def close_kill_group(job: int | None) -> None:
-    """Release a Job Object handle; processes still in the job keep running.
-
-    Args:
-        job: Handle from ``create_kill_group``, or None.
-    """
-    if job is not None:
-        windows_kernel32().CloseHandle(job)
-
-
-def start_git(args: list[str], cwd: Path, settings: Settings) -> tuple[subprocess.Popen[bytes], int | None]:
-    """Launch one git command without a shell and without interactive prompts, in a group that can be killed whole.
-
-    Args:
-        args: Git arguments, without the leading "git".
-        cwd: Working directory.
-        settings: Application settings.
-
-    Returns:
-        The running process and its Windows Job Object handle (None elsewhere).
-
-    Raises:
-        AppError: CLONE_FAILED with reason ``git_missing`` when git is not installed.
-    """
-    try:
-        process = subprocess.Popen(
-            ["git", *GIT_SAFE_CONFIG, *args],
-            cwd=cwd,
-            env=build_git_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **git_process_options(),
-        )
-    except FileNotFoundError as exc:
-        raise AppError(
-            ErrorCode.CLONE_FAILED, "git is not installed on the server", {"step": args[0], "reason": "git_missing"}
-        ) from exc
-    return process, create_kill_group(process.pid)
-
-
-def kill_process_tree(process: subprocess.Popen[bytes], job: int | None, settings: Settings) -> None:
-    """Kill a process and every process it started.
-
-    Killing only git would leave helpers such as ``git-remote-https`` running, holding the network, the workspace
-    folder and git's output pipe. Windows terminates the Job Object (falling back to ``taskkill /T /F``); other
-    systems kill the whole process group.
-
-    Args:
-        process: Process started by ``start_git``.
-        job: Its Job Object handle, or None.
-        settings: Application settings (``git_kill_timeout_s``).
-    """
-    try:
-        if job is not None and windows_kernel32().TerminateJobObject(job, 1):
-            pass
-        elif os.name == "nt":
-            if process.poll() is None:
-                subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=settings.git_kill_timeout_s,
-                    check=False,
-                )
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("process_tree_kill_failed", extra={"pid": process.pid, "exc_type": type(exc).__name__})
-    if process.poll() is None:
-        process.kill()
-
-
-def collect_git_output(process: subprocess.Popen[bytes], job: int | None, step: str, settings: Settings) -> str:
-    """Wait for git to finish, killing its whole process tree if it runs past ``clone_timeout_s``.
-
-    Args:
-        process: Process started by ``start_git``.
-        job: Its Job Object handle, or None.
-        step: Git subcommand, for errors and logs.
-        settings: Application settings (timeout and stderr log size).
-
-    Returns:
-        Standard output of the command.
-
-    Raises:
-        AppError: CLONE_FAILED with ``step`` and ``reason`` (timeout or exit_code) in the details.
-    """
-    try:
-        stdout, stderr = process.communicate(timeout=settings.clone_timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        kill_process_tree(process, job, settings)
-        process.communicate()
-        raise AppError(
+    if result.timed_out:
+        return AppError(
             ErrorCode.CLONE_FAILED,
             f"git {step} timed out after {settings.clone_timeout_s}s",
             {"step": step, "reason": "timeout"},
-        ) from exc
-    if process.returncode != 0:
-        message = stderr.decode(errors="replace")[-settings.git_stderr_max_chars :].strip()
-        logger.warning("git_failed", extra={"step": step, "exit_code": process.returncode, "stderr": message})
-        raise AppError(
-            ErrorCode.CLONE_FAILED,
-            f"git {step} failed",
-            {"step": step, "reason": "exit_code", "exit_code": process.returncode},
         )
-    return stdout.decode(errors="replace").strip()
+    message = capped_text(result.stderr)[-settings.git_stderr_max_chars :].strip()
+    logger.warning("git_failed", extra={"step": step, "exit_code": result.exit_code, "stderr": message})
+    return AppError(
+        ErrorCode.CLONE_FAILED,
+        f"git {step} failed",
+        {"step": step, "reason": "exit_code", "exit_code": result.exit_code},
+    )
 
 
 async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
-    """Run one git command; if the calling task is cancelled, kill git and everything it started.
+    """Run one git command without a shell or prompts; if the calling task is cancelled, kill git and every helper.
 
-    Launching is quick, so it happens on the event loop: a launch inside a thread could finish after a
-    cancellation and leak the process. Waiting happens in a thread (decision 8: no asyncio subprocesses).
-    ``asyncio.timeout`` or a shutdown cancels only the wait; this function then kills the process tree and waits
-    for the waiting thread to end, which is prompt once nothing holds git's pipes. So a cancelled job leaves no
-    process behind and the worker can exit at once.
+    ``asyncio.timeout`` or a shutdown cancels only the wait; ``run_process`` then kills the process tree and waits
+    for the waiting thread, so a cancelled job leaves no process behind (decision 55).
 
     Args:
         args: Git arguments, without the leading "git".
@@ -775,18 +619,23 @@ async def run_git(args: list[str], cwd: Path, settings: Settings) -> str:
     Raises:
         AppError: CLONE_FAILED when git is missing, fails or times out.
     """
-    process, job = start_git(args, cwd, settings)
-    waiter = asyncio.ensure_future(asyncio.to_thread(collect_git_output, process, job, args[0], settings))
     try:
-        return await asyncio.shield(waiter)
-    except asyncio.CancelledError:
-        await asyncio.shield(asyncio.to_thread(kill_process_tree, process, job, settings))
-        await asyncio.shield(asyncio.gather(waiter, return_exceptions=True))
-        logger.info("git_cancelled", extra={"step": args[0], "pid": process.pid})
-        raise
-    finally:
-        if waiter.done():
-            close_kill_group(job)
+        result = await run_process(
+            ["git", *GIT_SAFE_CONFIG, *args],
+            cwd=cwd,
+            env=build_git_env(),
+            timeout_s=settings.clone_timeout_s,
+            head_bytes=settings.git_output_max_bytes,
+            tail_bytes=settings.git_stderr_max_chars * 4,
+            kill_timeout_s=settings.git_kill_timeout_s,
+        )
+    except FileNotFoundError as exc:
+        raise AppError(
+            ErrorCode.CLONE_FAILED, "git is not installed on the server", {"step": args[0], "reason": "git_missing"}
+        ) from exc
+    if result.timed_out or result.exit_code != 0:
+        raise git_failure(args[0], result, settings)
+    return capped_text(result.stdout).strip()
 
 
 def is_within(candidate: str, root: str) -> bool:

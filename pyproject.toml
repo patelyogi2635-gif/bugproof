@@ -1,6 +1,6 @@
 [project]
 name = "bugproof"
-version = "0.4.0"
+version = "0.5.0"
 description = "Evidence-first agentic bug finder for GitHub Python repositories"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,6 +15,8 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0,<2.1",
     "asyncpg>=0.30",
     "alembic>=1.14",
+    "defusedxml>=0.7.1",
+    "packaging>=24.0",
 ]
 
 [dependency-groups]
@@ -37,12 +39,13 @@ markers = [
     "network: needs real network access",
     "e2e: full end-to-end run",
     "db: needs a real PostgreSQL; set BUGPROOF_TEST_DATABASE_URL (added automatically to tests that use the database)",
+    "docker: needs Docker, the bugproof-sandbox image and the egress proxy network (added automatically to tests that use the sandbox)",
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = ["tests/repomap/fixtures"]
+extend-exclude = ["tests/repomap/fixtures", "tests/sandbox/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RET"]

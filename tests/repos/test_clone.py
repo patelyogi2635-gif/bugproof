@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from app.core import process
 from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode
 from app.repos import controller
@@ -96,7 +97,7 @@ async def test_missing_git_becomes_clone_failed(
     def raise_missing(*args: object, **kwargs: object) -> None:
         raise FileNotFoundError("git")
 
-    monkeypatch.setattr(controller.subprocess, "Popen", raise_missing)
+    monkeypatch.setattr(process.subprocess, "Popen", raise_missing)
     with pytest.raises(AppError) as caught:
         await run_git(["init"], tmp_path, settings)
     assert caught.value.details == {"step": "init", "reason": "git_missing"}

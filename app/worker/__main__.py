@@ -2,12 +2,21 @@ import asyncio
 import logging
 import signal
 import sys
+from functools import partial
 from types import FrameType
 
 from app.core.config import Settings
 from app.core.db import build_engine
+from app.core.errors import AppError
 from app.core.logging import setup_logging
-from app.worker.controller import build_worker_id, run_worker
+from app.sandbox.controller import check_sandbox_ready
+from app.worker.controller import (
+    build_worker_id,
+    make_sandbox,
+    run_pipeline,
+    run_worker,
+    sweep_sandbox_containers,
+)
 
 logger = logging.getLogger("app.worker")
 
@@ -51,12 +60,29 @@ def install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Event
         signal.signal(sig, on_signal)
 
 
-async def serve(settings: Settings) -> None:
-    """Run the worker until a shutdown signal, owning its engine for its whole life.
+async def serve(settings: Settings) -> int:
+    """Check the sandbox, then run the worker until a shutdown signal, owning its engine for its whole life.
 
     Args:
         settings: Worker settings.
+
+    Returns:
+        Process exit code: 0 after a graceful stop, 2 when the sandbox is not ready.
     """
+    try:
+        info = await check_sandbox_ready(settings)
+    except AppError as exc:
+        logger.error(
+            "sandbox_not_ready",
+            extra={
+                "code": exc.code.value,
+                "reason": exc.details.get("reason"),
+                "detail": exc.message,
+                "hint": "start Docker, build the image (docker build -t bugproof-sandbox:1 docker/sandbox) and "
+                "start the proxy (docker compose up -d egress-proxy)",
+            },
+        )
+        return EXIT_CONFIG
     stop = asyncio.Event()
     install_signal_handlers(asyncio.get_running_loop(), stop)
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
@@ -72,20 +98,27 @@ async def serve(settings: Settings) -> None:
             "job_timeout_s": settings.run_job_timeout_s,
             "max_attempts": settings.worker_max_attempts,
             "workspace_root": str(settings.workspace_root),
+            "sandbox_image": info.image_id,
+            "sandbox_pythons": list(info.pythons),
         },
     )
+    pipeline = partial(run_pipeline, sandbox=make_sandbox(info))
     try:
-        await run_worker(engine, settings, stop, worker_id=worker_id)
+        await run_worker(
+            engine, settings, stop, pipeline, worker_id=worker_id, container_sweeper=sweep_sandbox_containers
+        )
     finally:
         await engine.dispose()
         logger.info("worker_stopped", extra={"worker_id": worker_id, "db_engine_disposed": True})
+    return EXIT_OK
 
 
 def main() -> int:
     """Start the worker: ``uv run python -m app.worker``.
 
     Returns:
-        Process exit code: 0 after a graceful stop, 2 without a database URL, 130 after a forced stop.
+        Process exit code: 0 after a graceful stop, 2 without a database URL or a ready sandbox, 130 after a
+        forced stop.
     """
     settings = Settings()
     setup_logging(settings.log_level)
@@ -95,11 +128,10 @@ def main() -> int:
     pool_size = settings.worker_max_jobs * DB_CONNECTIONS_PER_JOB + DB_CONNECTIONS_FOR_LOOP
     settings = settings.model_copy(update={"db_pool_size": pool_size, "db_max_overflow": 0})
     try:
-        asyncio.run(serve(settings))
+        return asyncio.run(serve(settings))
     except KeyboardInterrupt:
         logger.warning("worker_forced_exit", extra={"hint": "leases expire and another worker recovers the runs"})
         return EXIT_INTERRUPTED
-    return EXIT_OK
 
 
 if __name__ == "__main__":

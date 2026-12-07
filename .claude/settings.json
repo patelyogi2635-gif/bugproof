@@ -10,7 +10,21 @@
       "Bash(uv run *)",
       "Bash(uv sync --locked)",
       "PowerShell(uv run *)",
-      "PowerShell(uv sync --locked)"
+      "PowerShell(uv sync --locked)",
+      "Bash(docker build *)",
+      "Bash(docker image inspect *)",
+      "Bash(docker inspect *)",
+      "Bash(docker ps *)",
+      "Bash(docker compose up -d *)",
+      "Bash(docker compose ps *)",
+      "Bash(docker compose logs *)",
+      "PowerShell(docker build *)",
+      "PowerShell(docker image inspect *)",
+      "PowerShell(docker inspect *)",
+      "PowerShell(docker ps *)",
+      "PowerShell(docker compose up -d *)",
+      "PowerShell(docker compose ps *)",
+      "PowerShell(docker compose logs *)"
     ],
     "ask": [
       "Bash(uv add *)",

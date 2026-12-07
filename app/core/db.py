@@ -61,6 +61,7 @@ def load_all_tables() -> MetaData:
     """
     import_module("app.runs.repository")
     import_module("app.repomap.repository")
+    import_module("app.sandbox.repository")
     return metadata
 
 
