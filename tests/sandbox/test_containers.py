@@ -122,7 +122,7 @@ def image_json(labels: dict[str, str], image_id: str = "sha256:" + "b" * 64) -> 
 
 
 def test_image_info_matches_settings(settings: Settings) -> None:
-    info = parse_image_info(image_json({"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "1"}), settings)
+    info = parse_image_info(image_json({"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "2"}), settings)
 
     assert info.pythons == ("3.12", "3.13")
 
@@ -130,8 +130,8 @@ def test_image_info_matches_settings(settings: Settings) -> None:
 @pytest.mark.parametrize(
     "labels",
     [
-        {"bugproof.pythons": "3.13", "bugproof.image_version": "1"},
-        {"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "0"},
+        {"bugproof.pythons": "3.13", "bugproof.image_version": "2"},
+        {"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "1"},
         {},
     ],
 )
@@ -144,7 +144,7 @@ def test_image_info_mismatch(settings: Settings, labels: dict[str, str]) -> None
 
 def test_pinned_image_id_must_match(tmp_path: Path) -> None:
     settings = Settings(_env_file=None, workspace_root=tmp_path, sandbox_image_id="sha256:" + "c" * 64)
-    labels = {"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "1"}
+    labels = {"bugproof.pythons": "3.12,3.13", "bugproof.image_version": "2"}
 
     with pytest.raises(AppError):
         parse_image_info(image_json(labels), settings)

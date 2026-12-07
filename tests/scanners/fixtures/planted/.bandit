@@ -1,0 +1,3 @@
+[bandit]
+skips = B602,B506,B307,B404
+exclude = .

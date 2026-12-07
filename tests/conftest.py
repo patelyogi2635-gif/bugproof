@@ -161,7 +161,7 @@ def sandbox_info(tmp_path_factory: pytest.TempPathFactory) -> SandboxInfo:
     except AppError as exc:
         pytest.fail(
             f"Sandbox not ready ({exc.details.get('reason')}): {exc.message}. Start Docker, build the image with "
-            "'docker build -t bugproof-sandbox:1 docker/sandbox', start the proxy with "
+            "'docker build -t bugproof-sandbox:2 docker/sandbox', start the proxy with "
             "'docker compose up -d egress-proxy', or skip these tests with -m \"not docker\".",
             pytrace=False,
         )

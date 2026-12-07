@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import time
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,7 @@ LABEL_PYTHONS = "bugproof.pythons"
 LABEL_IMAGE_VERSION = "bugproof.image_version"
 CONTAINER_PREFIX = "bugproof-sbx-"
 ATTEMPT_PATTERN = re.compile(r"[0-9a-f]{1,32}")
+KIND_PATTERN = re.compile(r"[a-z]{1,10}")
 REPO_DIR = "/work/repo"
 OUT_DIR = "/work/out"
 HOME_DIR = "/work/home"
@@ -90,22 +91,27 @@ STDERR_HEADER = "\n--- stderr ---\n"
 MIB = 1024 * 1024
 
 
-def container_name(run_id: UUID, attempt: str) -> str:
-    """Name the container of one run attempt.
+def container_name(run_id: UUID, attempt: str, kind: str | None = None) -> str:
+    """Name a container of one run attempt.
 
     Args:
         run_id: Run the container belongs to.
-        attempt: Short hex token that makes the attempt unique (the lease token prefix in the worker).
+        attempt: Short hex token that makes the attempt unique (the lease token in the worker).
+        kind: Suffix for a second container of the same attempt, such as ``scan``; None for the baseline.
 
     Returns:
-        ``bugproof-sbx-<run_id>-<attempt>``.
+        ``bugproof-sbx-<run_id>-<attempt>``, plus ``-<kind>`` when given.
 
     Raises:
-        ValueError: When the attempt token is not short lowercase hex (a programming error).
+        ValueError: When the attempt token is not short lowercase hex, or the kind is not 1-10 lowercase letters
+            (a programming error).
     """
     if ATTEMPT_PATTERN.fullmatch(attempt) is None:
         raise ValueError("attempt must be 1-32 lowercase hex characters")
-    return f"{CONTAINER_PREFIX}{run_id}-{attempt}"
+    if kind is not None and KIND_PATTERN.fullmatch(kind) is None:
+        raise ValueError("kind must be 1-10 lowercase letters")
+    name = f"{CONTAINER_PREFIX}{run_id}-{attempt}"
+    return f"{name}-{kind}" if kind else name
 
 
 def container_labels(run_id: UUID, attempt: str, created_epoch: int) -> dict[str, str]:
@@ -766,7 +772,7 @@ def iter_repo_files(repo_dir: Path) -> list[tuple[Path, str, os.stat_result]]:
     return sorted(files, key=lambda item: item[1])
 
 
-def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings) -> int:
+def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings, include: Callable[[str], bool] | None = None) -> int:
     """Pack the repository into a tar file for the sandbox, without git metadata (blocking).
 
     Entries are normalized: owner 0, mode 0755 when any execute bit is set, else 0644, and one fixed mtime
@@ -777,6 +783,8 @@ def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings) -> int:
         repo_dir: Checked-out repository.
         dest: Tar file to write.
         settings: Application settings (``sandbox_max_repo_mb``, ``max_files``).
+        include: Keeps only the files whose relative POSIX path it accepts; all files when None. The limits
+            apply to the kept files.
 
     Returns:
         Number of files packed.
@@ -784,7 +792,7 @@ def build_repo_tar(repo_dir: Path, dest: Path, settings: Settings) -> int:
     Raises:
         AppError: REPO_LIMIT_EXCEEDED with reason ``repo_too_large`` or ``too_many_files``.
     """
-    files = iter_repo_files(repo_dir)
+    files = [entry for entry in iter_repo_files(repo_dir) if include is None or include(entry[1])]
     if len(files) > settings.max_files:
         raise AppError(ErrorCode.REPO_LIMIT_EXCEEDED, "Repository has too many files", {"reason": "too_many_files"})
     if sum(info.st_size for _, _, info in files) > settings.sandbox_max_repo_mb * MIB:
@@ -1083,10 +1091,40 @@ async def check_sandbox_ready(settings: Settings, require_network: bool = True) 
     return info
 
 
+async def create_and_copy(
+    name: str, labels: dict[str, str], image_ref: str, needs_network: bool, tar_path: Path, settings: Settings
+) -> None:
+    """Create and start a hardened container, then copy the repository tar into ``/work/repo``.
+
+    Args:
+        name: Container name.
+        labels: Container labels.
+        image_ref: Checked image ID.
+        needs_network: Attach the install network instead of none.
+        tar_path: Repository tar file.
+        settings: Application settings.
+
+    Raises:
+        AppError: From ``docker_control``.
+    """
+    await docker_control(build_create_args(name, labels, image_ref, needs_network, settings), settings, "create")
+    await docker_control(["start", name], settings, "start")
+    await docker_control(
+        build_exec_args(name, ["mkdir", "-p", REPO_DIR, OUT_DIR, HOME_DIR], settings), settings, "prepare"
+    )
+    copy = build_exec_args(
+        name,
+        ["tar", "-x", "-f", "-", "-C", REPO_DIR, "--no-same-owner", "--no-same-permissions"],
+        settings,
+        interactive=True,
+    )
+    await docker_control(copy, settings, "copy_repo", stdin_path=tar_path)
+
+
 async def start_container(
     name: str, labels: dict[str, str], info: SandboxInfo, plan: InstallPlan, tar_path: Path, settings: Settings
 ) -> None:
-    """Create and start the container, then copy the repository in.
+    """Create and start the baseline container, copy the repository in and create its venv.
 
     Args:
         name: Container name.
@@ -1099,20 +1137,7 @@ async def start_container(
     Raises:
         AppError: From ``docker_control``.
     """
-    await docker_control(
-        build_create_args(name, labels, info.image_id, plan.needs_network, settings), settings, "create"
-    )
-    await docker_control(["start", name], settings, "start")
-    await docker_control(
-        build_exec_args(name, ["mkdir", "-p", REPO_DIR, OUT_DIR, HOME_DIR], settings), settings, "prepare"
-    )
-    copy = build_exec_args(
-        name,
-        ["tar", "-x", "-f", "-", "-C", REPO_DIR, "--no-same-owner", "--no-same-permissions"],
-        settings,
-        interactive=True,
-    )
-    await docker_control(copy, settings, "copy_repo", stdin_path=tar_path)
+    await create_and_copy(name, labels, info.image_id, plan.needs_network, tar_path, settings)
     await docker_control(build_exec_args(name, plan.venv_argv, settings, workdir=REPO_DIR), settings, "create_venv")
 
 

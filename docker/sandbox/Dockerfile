@@ -15,23 +15,28 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     HOME=/work/home \
     LANG=C.UTF-8
 
-COPY tools.lock /opt/bugproof/tools.lock
+COPY tools.lock scanners.lock /opt/bugproof/
+COPY bandit.ini /opt/bugproof/bandit.ini
 
 RUN UV_PYTHON_DOWNLOADS=automatic UV_CACHE_DIR=/tmp/uv-cache uv python install 3.12 3.13 \
  && for version in 3.12 3.13; do \
       UV_CACHE_DIR=/tmp/uv-cache uv pip install --python "$(uv python find "$version")" --system \
         --break-system-packages --require-hashes --compile-bytecode -r /opt/bugproof/tools.lock; \
     done \
+ && UV_CACHE_DIR=/tmp/uv-cache uv venv --python 3.13 /opt/scanners \
+ && UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /opt/scanners/bin/python \
+      --require-hashes --compile-bytecode -r /opt/bugproof/scanners.lock \
+ && cp /opt/bugproof/bandit.ini /opt/scanners/bandit.ini \
  && rm -rf /tmp/uv-cache \
  && groupadd --gid 10001 sandbox \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /work/home --shell /usr/sbin/nologin sandbox \
  && groupadd --gid 10002 keeper \
  && useradd --uid 10002 --gid 10002 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin keeper \
  && touch /opt/bugproof/SANDBOX \
- && chmod -R a+rX,go-w /opt/python /opt/bugproof
+ && chmod -R a+rX,go-w /opt/python /opt/bugproof /opt/scanners
 
 LABEL bugproof.pythons="3.12,3.13" \
-      bugproof.image_version="1"
+      bugproof.image_version="2"
 
 USER 10002:10002
 WORKDIR /work

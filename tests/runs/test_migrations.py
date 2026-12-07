@@ -108,8 +108,8 @@ async def test_finding_status_check_accepts_every_enum_value(db_engine: AsyncEng
         ).scalar_one()
         await conn.execute(
             text(
-                "INSERT INTO findings (id, run_id, source, status, file_path, title) "
-                "VALUES (gen_random_uuid(), :run_id, 'ruff', :status, 'a.py', 't')"
+                "INSERT INTO findings (id, run_id, seq, source, status, severity, file_path, title) "
+                "VALUES (gen_random_uuid(), :run_id, 1, 'scanner', :status, 'high', 'a.py', 't')"
             ),
             {"run_id": run_id, "status": status.value},
         )
@@ -169,3 +169,42 @@ async def test_deleting_a_run_deletes_its_baseline(db_engine: AsyncEngine) -> No
         await conn.execute(text("DELETE FROM runs WHERE id = :run_id"), {"run_id": run_id})
         remaining = (await conn.execute(text("SELECT count(*) FROM run_baselines"))).scalar_one()
     assert remaining == 0
+
+
+@pytest.mark.parametrize(
+    ("values", "constraint"),
+    [
+        ("1, 'critical', NULL", "ck_findings_severity_valid"),
+        ("0, 'high', NULL", "ck_findings_seq_positive"),
+        (
+            "1, 'high', NULL), (gen_random_uuid(), :run_id, 1, 'scanner', 'low', 'b.py', 't', NULL",
+            "uq_findings_run_id_seq",
+        ),
+        (
+            "1, 'high', 'fp'), (gen_random_uuid(), :run_id, 2, 'scanner', 'low', 'b.py', 't', 'fp'",
+            "uq_findings_run_id_fingerprint",
+        ),
+    ],
+)
+async def test_finding_checks_reject_bad_values(db_engine: AsyncEngine, values: str, constraint: str) -> None:
+    seq, severity, fingerprint = values.split(", ", 2)
+    async with db_engine.begin() as conn:
+        run_id = (
+            await conn.execute(
+                text(
+                    "INSERT INTO runs (id, repo_full_name, repo_url, ref, commit_sha) "
+                    "VALUES (gen_random_uuid(), 'a/b', 'https://github.com/a/b', 'main', :sha) RETURNING id"
+                ),
+                {"sha": SHA},
+            )
+        ).scalar_one()
+    with pytest.raises(IntegrityError) as caught:
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO findings (id, run_id, seq, source, severity, file_path, title, fingerprint) "
+                    f"VALUES (gen_random_uuid(), :run_id, {seq}, 'scanner', {severity}, 'a.py', 't', {fingerprint})"
+                ),
+                {"run_id": run_id},
+            )
+    assert constraint in str(caught.value)

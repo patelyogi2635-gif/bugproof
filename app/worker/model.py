@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.sandbox.model import SandboxReport
+from app.scanners.model import ScanReport
 
 
 class OutcomeKind(StrEnum):
@@ -23,6 +24,7 @@ class PipelineStep(StrEnum):
     CLONE = "clone"
     MAP = "map"
     BASELINE = "baseline"
+    SCAN = "scan"
 
 
 class PipelineResult(BaseModel):
@@ -32,6 +34,7 @@ class PipelineResult(BaseModel):
     map_config_hash: str = Field(min_length=1)
     map_cached: bool = False
     baseline: SandboxReport | None = None
+    scan: ScanReport | None = None
 
 
 class JobOutcome(BaseModel):

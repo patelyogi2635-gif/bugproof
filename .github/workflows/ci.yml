@@ -59,7 +59,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: docker/sandbox
-          tags: bugproof-sandbox:1
+          tags: bugproof-sandbox:2
           load: true
           push: false
           cache-from: type=gha,scope=sandbox

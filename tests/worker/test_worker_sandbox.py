@@ -11,13 +11,23 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
 from app.core.db import transaction
-from app.runs.controller import get_run_baseline
+from app.runs.controller import get_run_baseline, get_run_findings
 from app.runs.model import EventType, RunRecord, RunStatus
 from app.runs.repository import get_run, insert_run, list_events
 from app.sandbox.controller import build_create_args, container_labels, container_name, docker_control, remove_container
 from app.sandbox.model import BaselineStatus, SandboxInfo, SandboxReport, TestOutcome
-from app.worker.controller import claim_one, make_sandbox, run_pipeline, run_worker, sweep_sandbox_containers
+from app.scanners.model import ScanStatus, ScanTool, Severity
+from app.worker.controller import (
+    claim_one,
+    make_sandbox,
+    make_scanner,
+    run_pipeline,
+    run_worker,
+    sweep_sandbox_containers,
+)
 from tests.sandbox.docker_helpers import SANDBOX_FIXTURES, containers_of, small_settings
+from tests.scanners.fakes import empty_scan
+from tests.scanners.test_scan_docker import PLANTED, PLANTED_FINDINGS
 
 WORKER = "test-worker"
 REPO = "a/b"
@@ -40,10 +50,10 @@ def settings(sandbox_info: SandboxInfo, tmp_path: Path) -> Settings:
     )
 
 
-def copy_fixture(name: str) -> Callable[[RunRecord, Path, Settings], Awaitable[None]]:
+def copy_fixture(name: str, root: Path = SANDBOX_FIXTURES) -> Callable[[RunRecord, Path, Settings], Awaitable[None]]:
     async def clone(run: RunRecord, workspace: Path, settings: Settings) -> None:
         await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=False)
-        await asyncio.to_thread(shutil.copytree, SANDBOX_FIXTURES / name, workspace, dirs_exist_ok=True)
+        await asyncio.to_thread(shutil.copytree, root / name, workspace, dirs_exist_ok=True)
 
     return clone
 
@@ -72,7 +82,12 @@ async def test_run_reaches_done_with_a_real_baseline(
     db_engine: AsyncEngine, settings: Settings, sandbox_info: SandboxInfo
 ) -> None:
     run = await create(db_engine, settings)
-    pipeline = partial(run_pipeline, sandbox=make_sandbox(sandbox_info), clone=copy_fixture("failing"))
+    pipeline = partial(
+        run_pipeline,
+        sandbox=make_sandbox(sandbox_info),
+        scanner=make_scanner(sandbox_info),
+        clone=copy_fixture(PLANTED.name, PLANTED.parent),
+    )
     stop = asyncio.Event()
     worker = asyncio.create_task(
         run_worker(db_engine, settings, stop, pipeline, WORKER, container_sweeper=sweep_sandbox_containers)
@@ -92,12 +107,18 @@ async def test_run_reaches_done_with_a_real_baseline(
     assert (done.status, done.error_code) == (RunStatus.DONE, None)
     baseline = await get_run_baseline(db_engine, run.id, TestOutcome.FAILED, settings)
     assert (baseline.status, baseline.total, baseline.passed, baseline.failed) == (BaselineStatus.FAILED, 2, 1, 1)
-    assert [case.nodeid for case in baseline.tests] == ["test_mixed::test_fails"]
+    assert [case.nodeid for case in baseline.tests] == ["tests.test_app_code::test_broken_total"]
     assert baseline.image_id == sandbox_info.image_id
+    page = await get_run_findings(db_engine, run.id, settings)
+    assert page.scan.status == ScanStatus.OK and page.scan.image_id == sandbox_info.image_id
+    assert {(f.tool.value, f.rule_id, f.file_path, f.line) for f in page.items} == PLANTED_FINDINGS
+    assert [f.severity for f in page.items] == sorted((f.severity for f in page.items), key=list(Severity).index)
+    bandit_only = await get_run_findings(db_engine, run.id, settings, tool=ScanTool.BANDIT)
+    assert {f.rule_id for f in bandit_only.items} == {"B602", "B506", "B307"}
     async with transaction(db_engine, settings) as conn:
         history = await list_events(conn, run.id, 0, 100)
     steps = [event.data.get("step") for event in history if event.type == EventType.STEP_FINISHED]
-    assert steps == ["clone", "map", "baseline"]
+    assert steps == ["clone", "map", "baseline", "scan"]
     assert await containers_of(run.id, settings) == []
 
 
@@ -116,7 +137,7 @@ async def test_orphan_container_of_a_crashed_worker_is_swept(db_engine: AsyncEng
     try:
         await docker_control(build_create_args(orphan, labels, info.image_id, False, settings), settings, "create")
         assert await containers_of(run.id, settings) == [orphan]
-        pipeline = partial(run_pipeline, sandbox=quick_sandbox, clone=copy_fixture("passing"))
+        pipeline = partial(run_pipeline, sandbox=quick_sandbox, scanner=empty_scan, clone=copy_fixture("passing"))
         stop = asyncio.Event()
         worker = asyncio.create_task(
             run_worker(db_engine, settings, stop, pipeline, WORKER, container_sweeper=sweep_sandbox_containers)
@@ -144,7 +165,9 @@ async def test_shutdown_during_the_baseline_leaves_no_container(
 ) -> None:
     run = await create(db_engine, settings)
     hasty = settings.model_copy(update={"worker_shutdown_grace_s": 0.5})
-    pipeline = partial(run_pipeline, sandbox=make_sandbox(sandbox_info), clone=copy_fixture("hang_session"))
+    pipeline = partial(
+        run_pipeline, sandbox=make_sandbox(sandbox_info), scanner=empty_scan, clone=copy_fixture("hang_session")
+    )
     stop = asyncio.Event()
     worker = asyncio.create_task(run_worker(db_engine, hasty, stop, pipeline, WORKER))
 

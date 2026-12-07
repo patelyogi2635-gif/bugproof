@@ -1,0 +1,5 @@
+[tool.ruff]
+exclude = ["*"]
+
+[tool.bandit]
+skips = ["B602", "B506", "B307"]

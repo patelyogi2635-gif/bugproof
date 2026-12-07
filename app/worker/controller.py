@@ -30,10 +30,13 @@ from app.runs.repository import (
     get_run_statuses,
     lock_expired_runs,
     requeue_run,
+    store_scan,
 )
 from app.sandbox.controller import is_too_old, list_sandbox_containers, remove_container, run_baseline, trim_for_storage
 from app.sandbox.model import ContainerInfo, SandboxInfo, SandboxReport
 from app.sandbox.repository import upsert_baseline
+from app.scanners.controller import run_scan, scan_summary_event
+from app.scanners.model import ScanReport
 from app.worker.model import (
     AttemptFolder,
     JobOutcome,
@@ -69,6 +72,7 @@ Cloner = Callable[[RunRecord, Path, Settings], Awaitable[None]]
 Mapper = Callable[[Path, Settings], Awaitable[RepoMap]]
 Pipeline = Callable[[RunRecord, Path, AsyncEngine, Settings], Awaitable[PipelineResult]]
 Sandbox = Callable[[RunRecord, Path, Settings], Awaitable[SandboxReport]]
+Scanner = Callable[[RunRecord, Path, Settings], Awaitable[ScanReport]]
 ContainerSweeper = Callable[[AsyncEngine, Settings], Awaitable[int]]
 
 
@@ -373,6 +377,27 @@ def make_sandbox(info: SandboxInfo) -> Sandbox:
     return sandbox
 
 
+def make_scanner(info: SandboxInfo) -> Scanner:
+    """Build the real scan step for a checked sandbox image.
+
+    The scan container is named like the baseline container plus ``-scan`` and carries the same run and attempt
+    labels, so the container sweeper treats it the same way.
+
+    Args:
+        info: Result of ``check_sandbox_ready`` at worker start.
+
+    Returns:
+        Async function that scans a claimed run's checkout.
+    """
+
+    async def scanner(run: RunRecord, workspace: Path, settings: Settings) -> ScanReport:
+        if run.lease_token is None:
+            raise ValueError("the scan step needs a claimed run")
+        return await run_scan(workspace, workspace.parent, run.id, run.lease_token.hex, info, settings)
+
+    return scanner
+
+
 def baseline_summary(report: SandboxReport) -> dict:
     """Small event payload describing a baseline.
 
@@ -400,13 +425,16 @@ async def run_pipeline(
     settings: Settings,
     *,
     sandbox: Sandbox,
+    scanner: Scanner,
     clone: Cloner = clone_commit,
     mapper: Mapper = map_repo,
 ) -> PipelineResult:
-    """Pipeline: clone the pinned commit, load or build its repo map, then take the test baseline in the sandbox.
+    """Pipeline: clone the pinned commit, load or build its repo map, take the test baseline in the sandbox, then
+    run the static scan in its own container.
 
-    A failing install or failing tests describe the repository, so they end in a report, not an error. Only sandbox
-    infrastructure problems raise (``SANDBOX_UNAVAILABLE`` is retried, ``SANDBOX_FAILED`` fails the run).
+    A failing install, failing tests or a scanner that breaks describe the repository (or one tool), so they end in
+    a report, not an error. Only sandbox infrastructure problems raise (``SANDBOX_UNAVAILABLE`` is retried,
+    ``SANDBOX_FAILED`` fails the run).
 
     Args:
         run: Claimed run.
@@ -415,11 +443,12 @@ async def run_pipeline(
         settings: Application settings.
         sandbox: Baseline step (``make_sandbox(info)``; a fake in tests). Required, so no pipeline skips it by
             accident.
+        scanner: Scan step (``make_scanner(info)``; a fake in tests). Required for the same reason.
         clone: Clone step (replaceable in tests).
         mapper: Map builder (replaceable in tests).
 
     Returns:
-        The repo map cache key and the baseline, trimmed for storage.
+        The repo map cache key, the baseline trimmed for storage, and the scan.
 
     Raises:
         AppError: From any step; LEASE_LOST when the lease moved on between steps.
@@ -446,7 +475,13 @@ async def run_pipeline(
             "test_s": round(report.test_duration_s, 1),
         },
     )
-    return result.model_copy(update={"baseline": trim_for_storage(report, settings.baseline_max_stored_tests)})
+    await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.SCAN.value})
+    scan = await scanner(run, workspace, settings)
+    await emit(
+        engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.SCAN.value, **scan_summary_event(scan)}
+    )
+    baseline = trim_for_storage(report, settings.baseline_max_stored_tests)
+    return result.model_copy(update={"baseline": baseline, "scan": scan})
 
 
 async def run_attempt(
@@ -484,10 +519,10 @@ async def run_attempt(
 async def finish_job(
     engine: AsyncEngine, run: RunRecord, settings: Settings, outcome: JobOutcome, result: PipelineResult | None
 ) -> RunRecord | None:
-    """Write the attempt's outcome, its baseline and its events in one fenced transaction.
+    """Write the attempt's outcome, its baseline, its scan findings and its events in one fenced transaction.
 
-    The baseline is stored only after ``complete_run`` matched our lease, so a worker that lost its lease can never
-    store one.
+    The baseline and the findings are stored only after ``complete_run`` matched our lease, so a worker that lost
+    its lease can never store them.
 
     Args:
         engine: Shared engine.
@@ -517,6 +552,9 @@ async def finish_job(
                 if result.baseline is not None:
                     await upsert_baseline(conn, run.id, run.commit_sha, result.baseline)
                     await append_event(conn, run.id, EventType.BASELINE_READY, baseline_summary(result.baseline))
+                if result.scan is not None:
+                    await store_scan(conn, run.id, result.scan)
+                    await append_event(conn, run.id, EventType.SCAN_READY, scan_summary_event(result.scan))
                 await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.DONE.value})
             return record
         if outcome.kind == OutcomeKind.RETRY:
