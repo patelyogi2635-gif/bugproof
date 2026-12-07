@@ -7,7 +7,7 @@
 | 1 | Ingest | code | Validate URL, GitHub API inspection, pin commit SHA, depth-1 fetch into a per-run workspace |
 | 2 | Map the repo | code | tree-sitter outline, import graph, dependency files, CI workflows, hotspots |
 | 3 | Setup and baseline | code (Phase 4); bounded agent later | Install deps in the sandbox, run the existing tests, store the baseline (`run_baselines`, `GET /runs/{id}/baseline`); a later agent may fix setup errors within a few attempts |
-| 4 | Static scan | code | ruff, mypy, bandit, Semgrep CE, pip-audit, gitleaks, normalized into Findings |
+| 4 | Static scan | code | ruff (bug-focused rules) and bandit in their own no-network container, normalized into unverified findings (`GET /runs/{id}/findings`); mypy, Semgrep CE, pip-audit, gitleaks later if needed |
 | 5 | Bug hunter | agent | Reads hotspots and findings through tools, proposes bug hypotheses |
 | 6 | Verifier | agent | Writes a minimal failing pytest per hypothesis and runs it; fails as predicted = confirmed, otherwise dropped or marked unverified. Parallel via LangGraph Send, bounded |
 | 7 | Fixer | agent | Patches confirmed bugs, reruns the repro test and the full suite, max 3 tries, no regressions allowed |
@@ -20,6 +20,7 @@
 - Sandbox (`app/sandbox`): one hardened Docker container per run attempt, driven through the docker CLI (decisions 65-77). Read-only root, all capabilities dropped, no-new-privileges, non-root, CPU / memory / pids / file / output limits, size-capped tmpfs only, no host mounts or host env (the repo goes in as a tar stream). Dependencies install through an allowlisting egress proxy (PyPI only) on an internal network; then the network is removed and leftover processes are killed before tests run. Hard timeouts; the container is always removed, and a label sweeper removes orphans.
 - Orchestration: LangGraph state graph with a Postgres checkpointer.
 - Agent tools (whitelist, all scoped to the repo folder): read_file, list_dir, search_code (ripgrep), run_tests, write_file. No general shell. Optionally exposed as an MCP server (FastMCP).
+- Static scan (`app/scanners`): ruff + bandit in a second hardened container per attempt with no network and only the repo's `.py` files; their JSON is treated as hostile input (decisions 93-100).
 - Storage: Postgres (runs, which are also the job queue; findings; events; repo map cache; test baselines; checkpoints).
 - Observability: structured logs with run_id; Langfuse for LLM traces and cost.
 
@@ -41,7 +42,7 @@
 | Database | PostgreSQL | MongoDB |
 | Sandbox | Docker CLI via subprocess (decision 65), own image with baked Pythons, squid egress proxy | Docker SDK for Python, gVisor (runsc), Firecracker, self-hosted E2B |
 | Code understanding | tree-sitter + ripgrep | Qdrant embeddings later |
-| Static analysis | ruff, mypy, bandit, Semgrep CE, pip-audit, gitleaks | pyright, osv-scanner |
+| Static analysis | ruff, bandit (Phase 5, decision 93) | mypy, Semgrep CE, pip-audit, gitleaks, pyright, osv-scanner |
 | Testing | pytest, pytest-asyncio, pytest-timeout, coverage.py, Hypothesis, mutmut (evals) | — |
 | GitHub | httpx for the REST API now; githubkit or PyGithub for publishing | — |
 | Observability | Langfuse (self-hosted) | Arize Phoenix |

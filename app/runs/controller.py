@@ -24,6 +24,7 @@ from app.runs.model import (
     TERMINAL_STATUSES,
     BaselineOut,
     EventType,
+    FindingPage,
     RunCreate,
     RunEvent,
     RunMapOut,
@@ -39,6 +40,7 @@ from app.runs.repository import (
     get_run,
     insert_run,
     list_events,
+    list_findings_page,
     list_runs_page,
     lock_run_key,
     run_lock_key,
@@ -46,6 +48,7 @@ from app.runs.repository import (
 )
 from app.sandbox.model import StoredBaseline, TestOutcome
 from app.sandbox.repository import get_baseline
+from app.scanners.model import ScanSummary, ScanTool, Severity
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,7 @@ GITHUB_WEB_URL = "https://github.com"
 SHORT_SHA_LENGTH = 12
 INVALID_CURSOR_MESSAGE = "Invalid pagination cursor"
 MAX_EVENT_ID_DIGITS = 10
+MAX_SEQ = 2**31 - 1
 
 
 def can_transition(current: RunStatus, target: RunStatus) -> bool:
@@ -617,3 +621,116 @@ async def get_run_baseline(
             {"run_id": str(run_id), "status": run.status.value},
         )
     return build_baseline_out(baseline, outcome)
+
+
+def encode_seq_cursor(seq: int) -> str:
+    """Encode the ``seq`` of the last finding of a page as an opaque string.
+
+    Args:
+        seq: ``seq`` of the last row.
+
+    Returns:
+        URL-safe base64 text without padding.
+    """
+    raw = json.dumps({"s": seq}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_seq_cursor(cursor: str, settings: Settings) -> int:
+    """Decode a cursor made by ``encode_seq_cursor``.
+
+    Args:
+        cursor: Cursor from a previous page.
+        settings: Application settings (``run_cursor_max_chars``).
+
+    Returns:
+        The ``seq`` to continue after.
+
+    Raises:
+        AppError: VALIDATION_ERROR when the cursor is too long or malformed.
+    """
+    if len(cursor) > settings.run_cursor_max_chars:
+        raise AppError(ErrorCode.VALIDATION_ERROR, INVALID_CURSOR_MESSAGE, {"field": "cursor"})
+    try:
+        seq = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))["s"]
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+        raise AppError(ErrorCode.VALIDATION_ERROR, INVALID_CURSOR_MESSAGE, {"field": "cursor"}) from exc
+    if isinstance(seq, bool) or not isinstance(seq, int) or not 0 <= seq <= MAX_SEQ:
+        raise AppError(ErrorCode.VALIDATION_ERROR, INVALID_CURSOR_MESSAGE, {"field": "cursor"})
+    return seq
+
+
+def resolve_findings_page_size(limit: int | None, settings: Settings) -> int:
+    """Apply the default findings page size and enforce the maximum.
+
+    Args:
+        limit: Requested page size, or None for the default.
+        settings: Application settings (``findings_page_default``, ``findings_page_max``).
+
+    Returns:
+        Page size to use.
+
+    Raises:
+        AppError: VALIDATION_ERROR when ``limit`` is outside ``1..findings_page_max``.
+    """
+    if limit is None:
+        return min(settings.findings_page_default, settings.findings_page_max)
+    if not 1 <= limit <= settings.findings_page_max:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            f"limit must be between 1 and {settings.findings_page_max}",
+            {"field": "limit", "max": settings.findings_page_max},
+        )
+    return limit
+
+
+async def get_run_findings(
+    engine: AsyncEngine,
+    run_id: UUID,
+    settings: Settings,
+    limit: int | None = None,
+    cursor: str | None = None,
+    severity: Severity | None = None,
+    tool: ScanTool | None = None,
+    rule_id: str | None = None,
+) -> FindingPage:
+    """Return one page of a run's findings (unverified scanner leads in this phase) with the scan summary.
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        settings: Application settings.
+        limit: Page size; the configured default when None.
+        cursor: ``next_cursor`` of the previous page, or None for the first page.
+        severity: Only this severity, when given.
+        tool: Only this scanner, when given.
+        rule_id: Only this rule, when given.
+
+    Returns:
+        FindingPage. The summary counts describe the whole scan, not the filtered page.
+
+    Raises:
+        AppError: VALIDATION_ERROR for a bad limit or cursor; RUN_NOT_FOUND; SCAN_NOT_READY (409) while the run has
+            no scan (queued, running, or failed before the scan).
+    """
+    size = resolve_findings_page_size(limit, settings)
+    after = decode_seq_cursor(cursor, settings) if cursor else 0
+    async with transaction(engine, settings) as conn:
+        run = await get_run(conn, run_id)
+        if run is None:
+            raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
+        if run.scan_summary is None:
+            raise AppError(
+                ErrorCode.SCAN_NOT_READY,
+                "The run has no static scan yet",
+                {"run_id": str(run_id), "status": run.status.value},
+            )
+        rows = await list_findings_page(conn, run_id, size + 1, after, severity, tool, rule_id)
+    page = rows[:size]
+    return FindingPage(
+        run_id=run.id,
+        commit_sha=run.commit_sha,
+        scan=ScanSummary.model_validate(run.scan_summary),
+        items=page,
+        next_cursor=encode_seq_cursor(page[-1].seq) if len(rows) > size else None,
+    )

@@ -13,7 +13,7 @@ uv sync
 Copy-Item .env.example .env   # then fill in the Required section
 docker compose up -d postgres egress-proxy
 docker compose ps
-docker build -t bugproof-sandbox:1 docker/sandbox
+docker build -t bugproof-sandbox:2 docker/sandbox
 uv run alembic upgrade head
 uv run uvicorn app.main:create_app --factory --reload
 ```

@@ -1,6 +1,6 @@
 [project]
 name = "bugproof"
-version = "0.5.0"
+version = "0.6.0"
 description = "Evidence-first agentic bug finder for GitHub Python repositories"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -45,7 +45,7 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = ["tests/repomap/fixtures", "tests/sandbox/fixtures"]
+extend-exclude = ["tests/repomap/fixtures", "tests/sandbox/fixtures", "tests/scanners/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RET"]

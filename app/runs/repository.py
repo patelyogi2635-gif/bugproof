@@ -26,6 +26,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.db import metadata
@@ -34,11 +35,14 @@ from app.runs.model import (
     REUSABLE_STATUSES,
     TERMINAL_STATUSES,
     EventType,
+    FindingOut,
+    FindingSource,
     FindingStatus,
     RunEvent,
     RunRecord,
     RunStatus,
 )
+from app.scanners.model import ScanReport, ScanTool, Severity
 
 RUN_LOCK_PREFIX = "run:"
 CLEARED_LEASE: dict[str, None] = {"lease_token": None, "lease_owner": None, "lease_expires_at": None}
@@ -82,6 +86,7 @@ runs = Table(
     Column("lease_expires_at", DateTime(timezone=True)),
     Column("map_schema_version", Integer),
     Column("map_config_hash", Text),
+    Column("scan_summary", JSONB),
     CheckConstraint(f"status IN ({sql_in_list([s.value for s in RunStatus])})", name="status_valid"),
     CheckConstraint("commit_sha ~ '^[0-9a-f]{40}$'", name="commit_sha_hex"),
     CheckConstraint("event_seq >= 0", name="event_seq_non_negative"),
@@ -99,16 +104,24 @@ findings = Table(
     metadata,
     Column("id", Uuid, primary_key=True),
     Column("run_id", Uuid, ForeignKey("runs.id", ondelete="CASCADE"), nullable=False),
+    Column("seq", Integer, nullable=False),
     Column("source", Text, nullable=False),
     Column("status", Text, nullable=False, server_default=FindingStatus.UNVERIFIED.value),
+    Column("tool", Text),
+    Column("rule_id", Text),
+    Column("severity", Text, nullable=False),
     Column("file_path", Text, nullable=False),
     Column("line", Integer),
     Column("title", Text, nullable=False),
+    Column("fingerprint", Text),
     Column("details", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint(f"status IN ({sql_in_list([s.value for s in FindingStatus])})", name="status_valid"),
     CheckConstraint("line IS NULL OR line >= 1", name="line_positive"),
-    Index("ix_findings_run_id", "run_id"),
+    CheckConstraint(f"severity IN ({sql_in_list([s.value for s in Severity])})", name="severity_valid"),
+    CheckConstraint("seq >= 1", name="seq_positive"),
+    UniqueConstraint("run_id", "seq"),
+    UniqueConstraint("run_id", "fingerprint"),
 )
 
 events = Table(
@@ -594,3 +607,83 @@ async def get_run_statuses(conn: AsyncConnection, run_ids: list[UUID]) -> dict[U
         return {}
     rows = (await conn.execute(select(runs).where(runs.c.id.in_(run_ids)))).mappings().all()
     return {row["id"]: RunRecord.model_validate(dict(row)) for row in rows}
+
+
+async def store_scan(conn: AsyncConnection, run_id: UUID, report: ScanReport) -> int:
+    """Store a run's scan summary and its findings as ``unverified`` scanner findings.
+
+    Call it in the same transaction as the fenced ``complete_run``, after that call succeeded, so only the worker
+    that still holds the lease can store findings. Findings get ``seq`` 1..n in the report's order (most severe
+    first); a finding whose fingerprint is already stored for the run is skipped.
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        report: Scan report, already deduplicated and capped.
+
+    Returns:
+        Number of findings inserted.
+    """
+    summary = report.model_dump(mode="json", exclude={"findings"})
+    await conn.execute(update(runs).where(runs.c.id == run_id).values(scan_summary=summary))
+    if not report.findings:
+        return 0
+    rows = [
+        {
+            "id": uuid4(),
+            "run_id": run_id,
+            "seq": seq,
+            "source": FindingSource.SCANNER.value,
+            "status": FindingStatus.UNVERIFIED.value,
+            "tool": finding.tool.value,
+            "rule_id": finding.rule_id,
+            "severity": finding.severity.value,
+            "file_path": finding.file_path,
+            "line": finding.line,
+            "title": finding.title,
+            "fingerprint": finding.fingerprint,
+            "details": finding.details,
+        }
+        for seq, finding in enumerate(report.findings, start=1)
+    ]
+    result = await conn.execute(pg_insert(findings).values(rows).on_conflict_do_nothing())
+    return result.rowcount
+
+
+async def list_findings_page(
+    conn: AsyncConnection,
+    run_id: UUID,
+    limit: int,
+    after_seq: int = 0,
+    severity: Severity | None = None,
+    tool: ScanTool | None = None,
+    rule_id: str | None = None,
+) -> list[FindingOut]:
+    """List a run's findings in ``seq`` order (most severe first for scanner findings), keyset-paginated.
+
+    Args:
+        conn: Open connection.
+        run_id: Run ID.
+        limit: Maximum rows. Pass ``page_size + 1`` to learn whether another page exists.
+        after_seq: ``seq`` of the last row of the previous page; 0 for the first page.
+        severity: Only this severity, when given.
+        tool: Only this scanner, when given.
+        rule_id: Only this rule, when given.
+
+    Returns:
+        Findings ordered by ``seq``.
+    """
+    query = (
+        select(findings)
+        .where(findings.c.run_id == run_id, findings.c.seq > after_seq)
+        .order_by(findings.c.seq)
+        .limit(limit)
+    )
+    if severity is not None:
+        query = query.where(findings.c.severity == severity.value)
+    if tool is not None:
+        query = query.where(findings.c.tool == tool.value)
+    if rule_id is not None:
+        query = query.where(findings.c.rule_id == rule_id)
+    rows = (await conn.execute(query)).mappings().all()
+    return [FindingOut.model_validate(dict(row)) for row in rows]

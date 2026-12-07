@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.repomap.model import RepoMap
 from app.sandbox.model import BaselineStatus, TestCaseResult
+from app.scanners.model import ScanSummary, ScanTool, Severity
 
 
 class RunStatus(StrEnum):
@@ -23,6 +24,11 @@ class FindingStatus(StrEnum):
     FIXED = "fixed"
 
 
+class FindingSource(StrEnum):
+    SCANNER = "scanner"
+    AGENT = "agent"
+
+
 class EventType(StrEnum):
     RUN_CREATED = "run_created"
     STATUS_CHANGED = "status_changed"
@@ -32,6 +38,7 @@ class EventType(StrEnum):
     LEASE_EXPIRED = "lease_expired"
     MAP_READY = "map_ready"
     BASELINE_READY = "baseline_ready"
+    SCAN_READY = "scan_ready"
 
 
 ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
@@ -63,6 +70,7 @@ class RunRecord(BaseModel):
     lease_expires_at: datetime | None = None
     map_schema_version: int | None = None
     map_config_hash: str | None = None
+    scan_summary: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None = None
@@ -144,3 +152,30 @@ class BaselineOut(BaseModel):
     tests_truncated: bool = Field(description="True when more test cases ran than were stored.")
     created_at: datetime
     updated_at: datetime
+
+
+class FindingOut(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: UUID
+    seq: int = Field(ge=1, description="Position in the run's list; scanner findings are ordered most severe first.")
+    source: FindingSource
+    status: FindingStatus
+    tool: ScanTool | None = None
+    rule_id: str | None = None
+    severity: Severity
+    file_path: str
+    line: int | None = None
+    title: str = Field(description="Scanner message (cleaned and capped). A lead to verify, not a confirmed bug.")
+    details: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class FindingPage(BaseModel):
+    run_id: UUID
+    commit_sha: str
+    scan: ScanSummary = Field(description="Scan status per tool and counts over every distinct finding.")
+    items: list[FindingOut]
+    next_cursor: str | None = Field(
+        default=None, description="Pass as `cursor` to get the next page; null on the last page."
+    )

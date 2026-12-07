@@ -13,6 +13,7 @@ from app.sandbox.controller import check_sandbox_ready
 from app.worker.controller import (
     build_worker_id,
     make_sandbox,
+    make_scanner,
     run_pipeline,
     run_worker,
     sweep_sandbox_containers,
@@ -78,7 +79,7 @@ async def serve(settings: Settings) -> int:
                 "code": exc.code.value,
                 "reason": exc.details.get("reason"),
                 "detail": exc.message,
-                "hint": "start Docker, build the image (docker build -t bugproof-sandbox:1 docker/sandbox) and "
+                "hint": "start Docker, build the image (docker build -t bugproof-sandbox:2 docker/sandbox) and "
                 "start the proxy (docker compose up -d egress-proxy)",
             },
         )
@@ -102,7 +103,7 @@ async def serve(settings: Settings) -> int:
             "sandbox_pythons": list(info.pythons),
         },
     )
-    pipeline = partial(run_pipeline, sandbox=make_sandbox(info))
+    pipeline = partial(run_pipeline, sandbox=make_sandbox(info), scanner=make_scanner(info))
     try:
         await run_worker(
             engine, settings, stop, pipeline, worker_id=worker_id, container_sweeper=sweep_sandbox_containers

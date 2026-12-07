@@ -9,10 +9,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ASYNCPG_URL_PREFIX = "postgresql+asyncpg://"
 HEARTBEATS_PER_LEASE = 3
 SANDBOX_CONTROL_ALLOWANCE = 4
+SCAN_TOOL_COUNT = 2
+SCAN_CONTROL_ALLOWANCE = 4
 IMAGE_REF_PATTERN = r"^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9._-]{1,128})?$"
 IMAGE_ID_PATTERN = r"^sha256:[0-9a-f]{64}$"
 DOCKER_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 PYTHON_VERSION_PATTERN = re.compile(r"3\.[0-9]{1,2}")
+RUFF_RULE_PATTERN = re.compile(r"[A-Z]{1,10}[0-9]{0,4}")
+BANDIT_RULE_PATTERN = re.compile(r"B[0-9]{3}")
 
 
 def pipeline_budget_s(settings: "Settings") -> float:
@@ -22,13 +26,16 @@ def pipeline_budget_s(settings: "Settings") -> float:
         settings: Application settings.
 
     Returns:
-        ``clone + install + test + SANDBOX_CONTROL_ALLOWANCE x control`` timeouts, in seconds.
+        ``clone + install + test + SANDBOX_CONTROL_ALLOWANCE x control`` for the baseline, plus
+        ``SCAN_TOOL_COUNT x scan tool + SCAN_CONTROL_ALLOWANCE x control`` for the scan, in seconds.
     """
     return (
         settings.clone_timeout_s
         + settings.sandbox_install_timeout_s
         + settings.sandbox_test_timeout_s
         + SANDBOX_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
+        + SCAN_TOOL_COUNT * settings.scan_tool_timeout_s
+        + SCAN_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
     )
 
 
@@ -53,7 +60,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.5.0"
+    app_version: str = "0.6.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -129,7 +136,7 @@ class Settings(BaseSettings):
     worker_retry_max_delay_s: float = Field(default=300.0, ge=0)
     worker_shutdown_grace_s: float = Field(default=30.0, ge=0)
     worker_db_error_backoff_s: float = Field(default=5.0, gt=0)
-    run_job_timeout_s: float = Field(default=900.0, gt=0)
+    run_job_timeout_s: float = Field(default=1020.0, gt=0)
     workspace_ttl_s: int = Field(default=3600, ge=0)
     workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
     max_queued_runs: int = Field(default=100, ge=1)
@@ -141,9 +148,9 @@ class Settings(BaseSettings):
     sse_retry_ms: int = Field(default=2000, ge=100)
     map_api_max_budget: int = Field(default=16000, ge=0)
     sandbox_docker_bin: str = Field(default="docker", min_length=1)
-    sandbox_image: str = Field(default="bugproof-sandbox:1", pattern=IMAGE_REF_PATTERN)
+    sandbox_image: str = Field(default="bugproof-sandbox:2", pattern=IMAGE_REF_PATTERN)
     sandbox_image_id: str | None = Field(default=None, pattern=IMAGE_ID_PATTERN)
-    sandbox_image_version: str = Field(default="1", pattern=r"^[0-9]+$")
+    sandbox_image_version: str = Field(default="2", pattern=r"^[0-9]+$")
     sandbox_runtime: str | None = Field(default=None, pattern=DOCKER_NAME_PATTERN)
     sandbox_install_network: str = Field(default="bugproof-sandbox-install", pattern=DOCKER_NAME_PATTERN)
     sandbox_proxy_url: str = Field(default="http://egress-proxy:3128", pattern=r"^http://[A-Za-z0-9.-]+:[0-9]{1,5}$")
@@ -172,14 +179,25 @@ class Settings(BaseSettings):
     sandbox_container_max_age_s: int = Field(default=1800, ge=60)
     sandbox_sweep_interval_s: float = Field(default=60.0, gt=0)
     baseline_max_stored_tests: int = Field(default=2000, ge=1)
+    scan_tool_timeout_s: float = Field(default=60.0, gt=0)
+    scan_max_output_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
+    scan_max_findings: int = Field(default=500, ge=1)
+    scan_max_message_chars: int = Field(default=500, ge=50)
+    scan_ruff_select: tuple[str, ...] = ("F", "B", "E9", "PLE", "PLW", "ASYNC", "RUF006")
+    scan_ruff_ignore: tuple[str, ...] = ("F401", "F403", "F405", "B008", "B905", "PLW0603", "PLW2901")
+    scan_ruff_target_version: str = Field(default="py312", pattern=r"^py3[0-9]{1,2}$")
+    scan_bandit_skip: tuple[str, ...] = ("B101", "B404", "B603")
+    scan_bandit_min_confidence: Literal["low", "medium", "high"] = "medium"
+    findings_page_default: int = Field(default=50, ge=1)
+    findings_page_max: int = Field(default=200, ge=1)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
         """Reject timeout combinations that would break the worker's safety rules.
 
         A cancelled job cannot stop its git thread, so the clone must time out before the whole job does. The
-        clone, install and test limits plus an allowance for the sandbox's short docker calls must also fit inside
-        the job timeout, so a slow step ends with its own status instead of a generic ``run_timeout``. The heartbeat
+        clone, install, test and scan limits plus an allowance for the sandbox's short docker calls must also fit
+        inside the job timeout, so a slow step ends with its own status instead of a generic ``run_timeout``. The heartbeat
         runs every third of the lease and the job fences itself ``worker_lease_safety_margin_s``
         before the lease ends, so at least one renewal must fit before that local deadline.
 
@@ -195,7 +213,9 @@ class Settings(BaseSettings):
         if pipeline_budget_s(self) >= self.run_job_timeout_s:
             raise ValueError(
                 "clone_timeout_s + sandbox_install_timeout_s + sandbox_test_timeout_s "
-                f"+ {SANDBOX_CONTROL_ALLOWANCE} x sandbox_control_timeout_s must be smaller than run_job_timeout_s"
+                f"+ {SCAN_TOOL_COUNT} x scan_tool_timeout_s "
+                f"+ {SANDBOX_CONTROL_ALLOWANCE + SCAN_CONTROL_ALLOWANCE} x sandbox_control_timeout_s "
+                "must be smaller than run_job_timeout_s"
             )
         if heartbeat_interval_s(self.worker_lease_s) + self.worker_lease_safety_margin_s >= self.worker_lease_s:
             raise ValueError("worker_lease_s / 3 + worker_lease_safety_margin_s must be smaller than worker_lease_s")
@@ -231,6 +251,24 @@ class Settings(BaseSettings):
             raise ValueError("sandbox_python_versions must list versions like 3.13")
         if self.sandbox_default_python not in self.sandbox_python_versions:
             raise ValueError("sandbox_default_python must be one of sandbox_python_versions")
+        return self
+
+    @model_validator(mode="after")
+    def check_scan_rules(self) -> "Settings":
+        """Reject scanner rule codes that are not plain codes, because they become scanner arguments.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When ``scan_ruff_select`` is empty or a ruff or bandit code has an unexpected shape.
+        """
+        if not self.scan_ruff_select:
+            raise ValueError("scan_ruff_select must list at least one rule")
+        if any(RUFF_RULE_PATTERN.fullmatch(code) is None for code in (*self.scan_ruff_select, *self.scan_ruff_ignore)):
+            raise ValueError("scan_ruff_select and scan_ruff_ignore must list ruff codes such as B006 or PLE")
+        if any(BANDIT_RULE_PATTERN.fullmatch(code) is None for code in self.scan_bandit_skip):
+            raise ValueError("scan_bandit_skip must list bandit codes such as B101")
         return self
 
     @field_validator("log_level", mode="before")

@@ -1,0 +1,86 @@
+[
+  {
+    "cell": null,
+    "code": "B006",
+    "end_location": {
+      "column": 29,
+      "row": 4
+    },
+    "filename": "/work/repo/app_code.py",
+    "fix": {
+      "applicability": "unsafe",
+      "edits": [
+        {
+          "content": "None",
+          "end_location": {
+            "column": 29,
+            "row": 4
+          },
+          "location": {
+            "column": 27,
+            "row": 4
+          }
+        },
+        {
+          "content": "    if bucket is None:\n        bucket = []\n",
+          "end_location": {
+            "column": 1,
+            "row": 5
+          },
+          "location": {
+            "column": 1,
+            "row": 5
+          }
+        }
+      ],
+      "message": "Replace with `None`; initialize within function"
+    },
+    "location": {
+      "column": 27,
+      "row": 4
+    },
+    "message": "Do not use mutable data structures for argument defaults",
+    "name": "mutable-argument-default",
+    "noqa_row": 4,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/mutable-argument-default"
+  },
+  {
+    "cell": null,
+    "code": "F821",
+    "end_location": {
+      "column": 40,
+      "row": 10
+    },
+    "filename": "/work/repo/app_code.py",
+    "fix": null,
+    "location": {
+      "column": 26,
+      "row": 10
+    },
+    "message": "Undefined name `missing_offset`",
+    "name": "undefined-name",
+    "noqa_row": 10,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/undefined-name"
+  },
+  {
+    "cell": null,
+    "code": "F631",
+    "end_location": {
+      "column": 40,
+      "row": 14
+    },
+    "filename": "/work/repo/app_code.py",
+    "fix": null,
+    "location": {
+      "column": 5,
+      "row": 14
+    },
+    "message": "Assert test is a non-empty tuple, which is always `True`",
+    "name": "assert-tuple",
+    "noqa_row": 14,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/assert-tuple"
+  }
+]

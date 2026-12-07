@@ -11,14 +11,16 @@ from app.runs.controller import (
     create_run,
     ensure_stream_capacity,
     get_run_baseline,
+    get_run_findings,
     get_run_map,
     get_run_or_404,
     list_runs,
     resolve_start_seq,
     stream_run_events,
 )
-from app.runs.model import BaselineOut, RunCreate, RunMapOut, RunOut, RunPage, RunStatus
+from app.runs.model import BaselineOut, FindingPage, RunCreate, RunMapOut, RunOut, RunPage, RunStatus
 from app.sandbox.model import TestOutcome
+from app.scanners.model import ScanTool, Severity
 
 router = APIRouter()
 
@@ -107,3 +109,20 @@ async def get_run_baseline_endpoint(
 ) -> BaselineOut:
     """Get the result of running the repository's own tests in the sandbox, before any change."""
     return await get_run_baseline(engine, run_id, outcome, settings)
+
+
+@router.get("/{run_id}/findings", response_model=FindingPage)
+async def get_run_findings_endpoint(
+    run_id: UUID,
+    engine: EngineDep,
+    settings: SettingsDep,
+    limit: Annotated[int | None, Query(description="Page size; the server caps it.")] = None,
+    cursor: Annotated[str | None, Query(description="next_cursor from the previous page.")] = None,
+    severity: Annotated[Severity | None, Query(description="Only findings of this severity.")] = None,
+    tool: Annotated[ScanTool | None, Query(description="Only findings of this scanner.")] = None,
+    rule: Annotated[
+        str | None, Query(max_length=40, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Only this rule ID.")
+    ] = None,
+) -> FindingPage:
+    """List a run's static-scan findings, most severe first. They are unverified leads, not confirmed bugs."""
+    return await get_run_findings(engine, run_id, settings, limit, cursor, severity, tool, rule)
