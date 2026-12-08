@@ -15,11 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.core.config import Settings, heartbeat_interval_s
 from app.core.db import transaction
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
+from app.core.http import jittered_backoff
 from app.core.logging import run_id_var
 from app.repomap.controller import dump_repo_map, map_config_hash, map_repo
 from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
 from app.repomap.repository import get_cached_map, store_map
-from app.repos.controller import checkout_commit, jittered_backoff, remove_workspace
+from app.repos.controller import checkout_commit, remove_workspace
 from app.runs.model import TERMINAL_STATUSES, EventType, RunRecord, RunStatus
 from app.runs.repository import (
     append_event,

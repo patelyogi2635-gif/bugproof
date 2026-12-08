@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import random
 import re
 import shutil
 import stat
@@ -14,6 +13,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
+from app.core.http import jittered_backoff, parse_retry_after
 from app.core.process import ProcessResult, capped_text, clean_env, run_process
 from app.repos.model import InspectionWarning, RepoInspection, RepoMetadata, RepoRef, ResolvedRepo, TreeStats
 
@@ -142,40 +142,6 @@ def is_primary_rate_limit(response: httpx.Response) -> bool:
         True for a 403 or 429 with ``x-ratelimit-remaining: 0``.
     """
     return response.status_code in RATE_LIMIT_STATUS and response.headers.get("x-ratelimit-remaining") == "0"
-
-
-def parse_retry_after(response: httpx.Response) -> float | None:
-    """Read the Retry-After header that GitHub sends with secondary rate limits.
-
-    Args:
-        response: Response from the GitHub API.
-
-    Returns:
-        Seconds to wait, or None when the header is missing or not a number of seconds.
-    """
-    value = response.headers.get("retry-after")
-    if value is None:
-        return None
-    try:
-        seconds = float(value)
-    except ValueError:
-        return None
-    return seconds if seconds >= 0 else None
-
-
-def jittered_backoff(attempt: int, base_s: float, max_s: float) -> float:
-    """Exponential backoff with jitter, so many clients do not retry at the same moment.
-
-    Args:
-        attempt: Zero-based attempt number that just failed.
-        base_s: Delay ceiling for the first retry.
-        max_s: Largest delay ceiling.
-
-    Returns:
-        Seconds to wait, between half and all of ``min(max_s, base_s * 2**attempt)``.
-    """
-    ceiling = min(max_s, base_s * 2**attempt)
-    return ceiling * random.uniform(0.5, 1.0)
 
 
 def backoff_delay(attempt: int, settings: Settings) -> float:
