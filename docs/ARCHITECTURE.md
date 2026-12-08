@@ -35,8 +35,8 @@
 | Layer | Pick | Alternatives |
 |---|---|---|
 | Orchestration | LangGraph | PydanticAI, plain asyncio state machine |
-| LLM routing | LiteLLM | Direct SDKs |
-| Models | Groq free (gpt-oss-120b), OpenRouter `:free`, Gemini free tier | Other free tiers that do not train on data |
+| LLM routing | Own thin httpx client for OpenAI-compatible `/chat/completions` (decision 103) | LiteLLM, provider SDKs |
+| Models | Groq free (gpt-oss-120b), OpenRouter `:free` with `data_collection: deny` (decision 104) | Other free tiers that do not train on data; Gemini free tier excluded (trains on prompts) |
 | API | FastAPI + SSE | — |
 | Queue | Postgres `SKIP LOCKED` queue on the runs table (decision 50) | ARQ (maintenance-only), SAQ, Dramatiq, Celery, Procrastinate |
 | Database | PostgreSQL | MongoDB |

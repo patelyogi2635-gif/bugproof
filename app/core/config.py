@@ -17,6 +17,8 @@ DOCKER_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 PYTHON_VERSION_PATTERN = re.compile(r"3\.[0-9]{1,2}")
 RUFF_RULE_PATTERN = re.compile(r"[A-Z]{1,10}[0-9]{0,4}")
 BANDIT_RULE_PATTERN = re.compile(r"B[0-9]{3}")
+LLM_BASE_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$"
+LLM_MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
 
 
 def pipeline_budget_s(settings: "Settings") -> float:
@@ -60,7 +62,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.6.0"
+    app_version: str = "0.7.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -190,6 +192,41 @@ class Settings(BaseSettings):
     scan_bandit_min_confidence: Literal["low", "medium", "high"] = "medium"
     findings_page_default: int = Field(default=50, ge=1)
     findings_page_max: int = Field(default=200, ge=1)
+    groq_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    llm_provider_order: tuple[Literal["groq", "openrouter"], ...] = ("groq", "openrouter")
+    llm_groq_base_url: str = Field(default="https://api.groq.com/openai/v1", pattern=LLM_BASE_URL_PATTERN)
+    llm_groq_model: str = Field(default="openai/gpt-oss-120b", pattern=LLM_MODEL_PATTERN)
+    llm_groq_rpm: int = Field(default=30, ge=1)
+    llm_groq_tpm: int = Field(default=8000, ge=100)
+    llm_groq_json_schema: bool = True
+    llm_groq_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    llm_openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", pattern=LLM_BASE_URL_PATTERN)
+    llm_openrouter_model: str = Field(default="recursive/flint-v1.1:free", pattern=LLM_MODEL_PATTERN)
+    llm_openrouter_rpm: int = Field(default=20, ge=1)
+    llm_openrouter_tpm: int = Field(default=20_000, ge=100)
+    llm_openrouter_json_schema: bool = False
+    llm_openrouter_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    llm_connect_timeout_s: float = Field(default=5.0, gt=0)
+    llm_read_timeout_s: float = Field(default=60.0, gt=0)
+    llm_call_timeout_s: float = Field(default=90.0, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_backoff_base_s: float = Field(default=1.0, ge=0)
+    llm_backoff_max_s: float = Field(default=8.0, ge=0)
+    llm_max_wait_s: float = Field(default=20.0, ge=0)
+    llm_rate_limit_pause_s: float = Field(default=30.0, gt=0)
+    llm_breaker_threshold: int = Field(default=3, ge=1)
+    llm_breaker_cooldown_s: float = Field(default=60.0, gt=0)
+    llm_auth_cooldown_s: float = Field(default=600.0, gt=0)
+    llm_run_token_budget: int = Field(default=200_000, ge=1000)
+    llm_max_prompt_tokens: int = Field(default=5000, ge=100)
+    llm_max_output_tokens: int = Field(default=2000, ge=16)
+    llm_chars_per_token: float = Field(default=3.0, gt=0)
+    llm_max_response_bytes: int = Field(default=1024 * 1024, ge=1024)
+    llm_max_repair_chars: int = Field(default=4000, ge=100)
+    llm_max_error_chars: int = Field(default=300, ge=50)
+    llm_probe_max_models: int = Field(default=8, ge=1, le=50)
+    llm_max_connections: int = Field(default=10, ge=1)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
@@ -269,6 +306,32 @@ class Settings(BaseSettings):
             raise ValueError("scan_ruff_select and scan_ruff_ignore must list ruff codes such as B006 or PLE")
         if any(BANDIT_RULE_PATTERN.fullmatch(code) is None for code in self.scan_bandit_skip):
             raise ValueError("scan_bandit_skip must list bandit codes such as B101")
+        return self
+
+    @model_validator(mode="after")
+    def check_llm_limits(self) -> "Settings":
+        """Reject LLM settings that could never work.
+
+        A request is refused when its prompt plus output reservation does not fit in a provider's tokens-per-minute
+        bucket, so the largest allowed request must fit in every provider of the chain. The whole-call timeout must
+        leave room for the read timeout, so a slow read ends with its own error first.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When the provider order is empty or repeats a provider, the largest request does not fit a
+                provider's TPM limit, or ``llm_read_timeout_s`` is not smaller than ``llm_call_timeout_s``.
+        """
+        if not self.llm_provider_order or len(set(self.llm_provider_order)) != len(self.llm_provider_order):
+            raise ValueError("llm_provider_order must list each provider once")
+        largest_request = self.llm_max_prompt_tokens + self.llm_max_output_tokens
+        tpm_by_provider = {"groq": self.llm_groq_tpm, "openrouter": self.llm_openrouter_tpm}
+        for provider in self.llm_provider_order:
+            if largest_request > tpm_by_provider[provider]:
+                raise ValueError(f"llm_max_prompt_tokens + llm_max_output_tokens must fit llm_{provider}_tpm")
+        if self.llm_read_timeout_s >= self.llm_call_timeout_s:
+            raise ValueError("llm_read_timeout_s must be smaller than llm_call_timeout_s")
         return self
 
     @field_validator("log_level", mode="before")

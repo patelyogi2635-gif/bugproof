@@ -14,7 +14,7 @@ Core promise: a bug is reported as confirmed only when a failing test proves it.
 Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, PowerShell. Manual testing via terminal, FastAPI `/docs`, and Thunder Client.
 
 ## Hard constraints
-- Free and open-source only. LLMs: free hosted APIs only, NO local models (no Ollama). Groq is primary; OpenRouter `:free` models and Gemini free tier are fallbacks, routed through LiteLLM. Never use a provider that trains on submitted data.
+- Free and open-source only. LLMs: free hosted APIs only, NO local models (no Ollama). Groq is primary; OpenRouter `:free` (with `data_collection: deny`) is the fallback, through our own httpx client. Gemini free tier is excluded because it trains on prompts. Never use a provider that trains on submitted data.
 - Free tiers are rate-limited (Groq free: roughly 8K tokens/min on large models). Never send a whole repo to an LLM; use the repo map plus targeted file reads, and enforce a token budget per run.
 - v1 scope: public Python repos that use pytest, within the size limits in Settings.
 - Never push to a default branch. Only `bugproof/<run-id>` branches and draft PRs, only after human approval.

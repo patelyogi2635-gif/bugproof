@@ -1,6 +1,6 @@
 [project]
 name = "bugproof"
-version = "0.6.0"
+version = "0.7.0"
 description = "Evidence-first agentic bug finder for GitHub Python repositories"
 readme = "README.md"
 requires-python = ">=3.12"

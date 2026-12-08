@@ -24,11 +24,12 @@ from tests.sandbox.docker_helpers import small_settings
 
 SECRET_EXCEPTION_TEXT = "secret-internal-detail"
 TEST_DATABASE_URL_ENV = "BUGPROOF_TEST_DATABASE_URL"
+TEST_LLM_KEY_ENVS = frozenset({"BUGPROOF_TEST_GROQ_API_KEY", "BUGPROOF_TEST_OPENROUTER_API_KEY"})
 TEST_DATABASE_SUFFIX = "_test"
 DB_FIXTURE = "migrated_database_url"
 DOCKER_FIXTURE = "sandbox_info"
 SETTINGS_ENV_PREFIX = "BUGPROOF_"
-KEPT_ENV = frozenset({TEST_DATABASE_URL_ENV})
+KEPT_ENV = frozenset({TEST_DATABASE_URL_ENV}) | TEST_LLM_KEY_ENVS
 PROXY_ENV = frozenset({"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"})
 
 

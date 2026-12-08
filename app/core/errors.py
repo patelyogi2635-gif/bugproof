@@ -37,6 +37,8 @@ class ErrorCode(StrEnum):
     SANDBOX_UNAVAILABLE = "sandbox_unavailable"
     SANDBOX_FAILED = "sandbox_failed"
     LLM_UNAVAILABLE = "llm_unavailable"
+    LLM_BUDGET_EXCEEDED = "llm_budget_exceeded"
+    LLM_INVALID_OUTPUT = "llm_invalid_output"
     REPO_MAP_FAILED = "repo_map_failed"
     RUN_NOT_FOUND = "run_not_found"
     INVALID_RUN_TRANSITION = "invalid_run_transition"
@@ -68,6 +70,8 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.SANDBOX_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SANDBOX_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
     ErrorCode.LLM_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.LLM_BUDGET_EXCEEDED: HTTPStatus.UNPROCESSABLE_ENTITY,
+    ErrorCode.LLM_INVALID_OUTPUT: HTTPStatus.BAD_GATEWAY,
     ErrorCode.REPO_MAP_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
     ErrorCode.RUN_NOT_FOUND: HTTPStatus.NOT_FOUND,
     ErrorCode.INVALID_RUN_TRANSITION: HTTPStatus.CONFLICT,
