@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
 from app.core.db import transaction
+from app.core.errors import AppError, ErrorCode
 from app.main import lifespan
 from app.runs.controller import encode_seq_cursor
 from app.runs.model import EventType, RunRecord, RunStatus
 from app.runs.repository import findings, get_run, insert_run, list_events, store_scan
 from app.scanners.model import ScanTool, Severity
-from app.worker.controller import claim_one, finish_job
+from app.worker.controller import checkpoint_scan, claim_one, finish_job
 from app.worker.model import JobOutcome, OutcomeKind, PipelineResult
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import build_settings
@@ -203,13 +204,19 @@ async def test_cursor_past_the_end_gives_an_empty_page(
     assert (body["items"], body["next_cursor"]) == ([], None)
 
 
-async def test_completion_stores_findings_and_scan_ready(db_engine: AsyncEngine, settings: Settings) -> None:
+async def test_scan_checkpoint_stores_findings_and_scan_ready(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await queued_run(db_engine, settings)
     claimed = await claim_one(db_engine, settings, "w")
     assert claimed is not None
-    result = PipelineResult(map_schema_version=1, map_config_hash="h", scan=scan_report_of(planted_findings()))
 
-    record = await finish_job(db_engine, claimed, settings, JobOutcome(kind=OutcomeKind.COMPLETE), result)
+    await checkpoint_scan(db_engine, claimed, settings, scan_report_of(planted_findings()))
+    record = await finish_job(
+        db_engine,
+        claimed,
+        settings,
+        JobOutcome(kind=OutcomeKind.COMPLETE),
+        PipelineResult(map_schema_version=1, map_config_hash="h"),
+    )
 
     assert record is not None and record.status == RunStatus.DONE
     assert await count_findings(db_engine, settings, run.id) == 25
@@ -225,11 +232,11 @@ async def test_lost_lease_stores_no_findings(db_engine: AsyncEngine, settings: S
     claimed = await claim_one(db_engine, settings, "w")
     assert claimed is not None
     stale = claimed.model_copy(update={"lease_token": uuid4()})
-    result = PipelineResult(map_schema_version=1, map_config_hash="h", scan=scan_report_of(planted_findings()))
 
-    record = await finish_job(db_engine, stale, settings, JobOutcome(kind=OutcomeKind.COMPLETE), result)
+    with pytest.raises(AppError) as caught:
+        await checkpoint_scan(db_engine, stale, settings, scan_report_of(planted_findings()))
 
-    assert record is None
+    assert caught.value.code == ErrorCode.LEASE_LOST
     assert await count_findings(db_engine, settings, run.id) == 0
     async with transaction(db_engine, settings) as conn:
         current = await get_run(conn, run.id)

@@ -28,6 +28,7 @@ from app.worker.controller import (
 from tests.sandbox.docker_helpers import SANDBOX_FIXTURES, containers_of, small_settings
 from tests.scanners.fakes import empty_scan
 from tests.scanners.test_scan_docker import PLANTED, PLANTED_FINDINGS
+from tests.worker.fakes import as_session
 
 WORKER = "test-worker"
 REPO = "a/b"
@@ -137,7 +138,9 @@ async def test_orphan_container_of_a_crashed_worker_is_swept(db_engine: AsyncEng
     try:
         await docker_control(build_create_args(orphan, labels, info.image_id, False, settings), settings, "create")
         assert await containers_of(run.id, settings) == [orphan]
-        pipeline = partial(run_pipeline, sandbox=quick_sandbox, scanner=empty_scan, clone=copy_fixture("passing"))
+        pipeline = partial(
+            run_pipeline, sandbox=as_session(quick_sandbox), scanner=empty_scan, clone=copy_fixture("passing")
+        )
         stop = asyncio.Event()
         worker = asyncio.create_task(
             run_worker(db_engine, settings, stop, pipeline, WORKER, container_sweeper=sweep_sandbox_containers)

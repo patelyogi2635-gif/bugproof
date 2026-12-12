@@ -15,6 +15,7 @@ from app.llm.controller import (
     estimate_prompt_tokens,
     limiter_wait_s,
     new_limiter,
+    ordered_providers,
     parse_structured,
     provider_configs,
     provider_error_code,
@@ -29,7 +30,7 @@ from app.llm.controller import (
     try_reserve,
     wrap_untrusted,
 )
-from app.llm.model import AttemptOutcome, BreakerState, CallStatus, ProviderName, RunBudget
+from app.llm.model import AttemptOutcome, BreakerState, CallStatus, ModelTier, ProviderName, ProviderState, RunBudget
 from tests.llm.fakes import GROQ_KEY, OPENROUTER_KEY, chat_body, error_reply, llm_settings, user_request
 
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
@@ -349,3 +350,49 @@ def test_tpm_check_only_applies_to_providers_in_the_chain() -> None:
     settings = Settings(_env_file=None, llm_provider_order=("openrouter",), llm_groq_tpm=100)
 
     assert settings.llm_groq_tpm == 100
+
+
+def test_groq_small_model_is_its_own_chain_entry() -> None:
+    configs = provider_configs(llm_settings(llm_groq_small_model="openai/gpt-oss-20b", llm_groq_small_tpm=9000))
+
+    assert [(config.name, config.model, config.tier) for config in configs] == [
+        (ProviderName.GROQ, "openai/gpt-oss-120b", ModelTier.MAIN),
+        (ProviderName.GROQ, "openai/gpt-oss-20b", ModelTier.SMALL),
+        (ProviderName.OPENROUTER, "recursive/flint-v1.1:free", ModelTier.MAIN),
+    ]
+    assert configs[1].tpm == 9000 and configs[1].api_key == configs[0].api_key
+    assert configs[1].json_schema is True and configs[1].extra_body == {}
+
+
+def test_small_model_needs_a_groq_key() -> None:
+    configs = provider_configs(llm_settings(groq_api_key=None, llm_groq_small_model="openai/gpt-oss-20b"))
+
+    assert [config.name for config in configs] == [ProviderName.OPENROUTER]
+
+
+def test_default_settings_use_gpt_oss_20b_as_the_small_model() -> None:
+    assert Settings(_env_file=None).llm_groq_small_model == "openai/gpt-oss-20b"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"llm_groq_small_model": "openai/gpt-oss-120b"},
+        {"llm_groq_small_tpm": 1000},
+        {"llm_groq_small_model": "bad model"},
+    ],
+)
+def test_invalid_small_model_settings_are_rejected(overrides: dict) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **overrides)
+
+
+def test_ordered_providers_puts_small_models_first_only_for_small_requests() -> None:
+    settings = llm_settings(llm_groq_small_model="openai/gpt-oss-20b")
+    states = [ProviderState(config=config, limiter=new_limiter(config, 0.0)) for config in provider_configs(settings)]
+
+    main = [state.config.model for state in ordered_providers(states, ModelTier.MAIN)]
+    small = [state.config.model for state in ordered_providers(states, ModelTier.SMALL)]
+
+    assert main == ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "recursive/flint-v1.1:free"]
+    assert small == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "recursive/flint-v1.1:free"]

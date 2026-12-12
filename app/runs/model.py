@@ -39,6 +39,9 @@ class EventType(StrEnum):
     MAP_READY = "map_ready"
     BASELINE_READY = "baseline_ready"
     SCAN_READY = "scan_ready"
+    HYPOTHESES_READY = "hypotheses_ready"
+    FINDING_VERIFIED = "finding_verified"
+    AGENT_FINISHED = "agent_finished"
 
 
 ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
@@ -71,6 +74,7 @@ class RunRecord(BaseModel):
     map_schema_version: int | None = None
     map_config_hash: str | None = None
     scan_summary: dict[str, Any] | None = None
+    agent_summary: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None = None
@@ -94,6 +98,10 @@ class RunOut(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     attempts: int = 0
+    agent_summary: dict[str, Any] | None = Field(
+        default=None,
+        description="Agent progress: phase, counts of confirmed, rejected and unverified bugs, why it stopped.",
+    )
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None = None
@@ -166,15 +174,36 @@ class FindingOut(BaseModel):
     severity: Severity
     file_path: str
     line: int | None = None
-    title: str = Field(description="Scanner message (cleaned and capped). A lead to verify, not a confirmed bug.")
+    title: str = Field(
+        description="Scanner message, or the agent's claim. Only status `confirmed` means a failing test proved it."
+    )
     details: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class FindingEvidenceOut(BaseModel):
+    hypothesis: dict[str, Any] = Field(description="The agent's hypothesis, including its cited evidence.")
+    rank: int | None = None
+    selected: bool = Field(description="Whether the hypothesis was picked for verification.")
+    verdict_reason: str | None = Field(default=None, description="Why it was rejected, when it was.")
+    failure: dict[str, Any] | None = Field(default=None, description="How the repro test failed (kind, actual value).")
+    cited_evidence: list[dict[str, Any]] | None = Field(
+        default=None, description="Evidence with the repository's own text at each cited file:line."
+    )
+    repro_test: str | None = Field(default=None, description="The generated pytest file.")
+    verify_output: str | None = Field(default=None, description="The repro test's failure output (capped).")
+    verify_attempts: int = 0
+
+
+class FindingDetail(FindingOut):
+    evidence: FindingEvidenceOut | None = Field(default=None, description="Verification record; null for scan leads.")
 
 
 class FindingPage(BaseModel):
     run_id: UUID
     commit_sha: str
     scan: ScanSummary = Field(description="Scan status per tool and counts over every distinct finding.")
+    agent_summary: dict[str, Any] | None = Field(default=None, description="Agent progress, as on the run.")
     items: list[FindingOut]
     next_cursor: str | None = Field(
         default=None, description="Pass as `cursor` to get the next page; null on the last page."

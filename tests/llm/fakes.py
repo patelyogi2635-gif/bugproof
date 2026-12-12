@@ -13,6 +13,10 @@ GROQ_HOST = "api.groq.com"
 OPENROUTER_HOST = "openrouter.ai"
 GROQ_KEY = "gsk_test_groq_key_0001"
 OPENROUTER_KEY = "sk-or-test-openrouter-key-0002"
+GROQ_MAIN_MODEL = "openai/gpt-oss-120b"
+GROQ_SMALL_MODEL = "openai/gpt-oss-20b"
+GROQ_MAIN = f"{GROQ_HOST}/{GROQ_MAIN_MODEL}"
+GROQ_SMALL = f"{GROQ_HOST}/{GROQ_SMALL_MODEL}"
 START_TIME = 1000.0
 HANG_S = 30.0
 
@@ -94,11 +98,11 @@ def error_reply(status: int, code: str | int | None = None, headers: dict[str, s
 
 
 def scripted_transport(script: dict[str, list[Reply]], requests: list[httpx.Request]) -> httpx.MockTransport:
-    """Answer each provider host from its own queue of scripted replies.
+    """Answer each provider host, or each ``host/model``, from its own queue of scripted replies.
 
     Args:
-        script: Replies per host, used in order; an exception is raised instead of answering, and a number makes
-            the provider hang for that many real seconds.
+        script: Replies per ``host/model`` key (checked first) or per host, used in order; an exception is raised
+            instead of answering, and a number makes the provider hang for that many real seconds.
         requests: Every request received is appended here.
 
     Returns:
@@ -107,9 +111,10 @@ def scripted_transport(script: dict[str, list[Reply]], requests: list[httpx.Requ
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        queue = script.get(request.url.host)
+        model = json.loads(request.content).get("model") if request.content else None
+        queue = script.get(f"{request.url.host}/{model}") or script.get(request.url.host)
         if not queue:
-            raise AssertionError(f"unscripted call to {request.url.host}")
+            raise AssertionError(f"unscripted call to {request.url.host} for {model}")
         reply = queue.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -122,15 +127,20 @@ def scripted_transport(script: dict[str, list[Reply]], requests: list[httpx.Requ
 
 
 def llm_settings(**overrides: Any) -> Settings:
-    """Settings with fake keys for both providers.
+    """Settings with fake keys for both providers and, unless overridden, no small Groq model.
 
     Args:
-        **overrides: Setting overrides.
+        **overrides: Setting overrides; pass ``llm_groq_small_model=GROQ_SMALL_MODEL`` for the two-model chain.
 
     Returns:
         Settings that never read the environment file.
     """
-    values: dict[str, Any] = {"groq_api_key": GROQ_KEY, "openrouter_api_key": OPENROUTER_KEY, **overrides}
+    values: dict[str, Any] = {
+        "groq_api_key": GROQ_KEY,
+        "openrouter_api_key": OPENROUTER_KEY,
+        "llm_groq_small_model": None,
+        **overrides,
+    }
     return Settings(_env_file=None, **values)
 
 

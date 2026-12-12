@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from app.agent.repository import get_finding_with_evidence
 from app.core.config import Settings
 from app.core.db import transaction
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
@@ -24,7 +25,11 @@ from app.runs.model import (
     TERMINAL_STATUSES,
     BaselineOut,
     EventType,
+    FindingDetail,
+    FindingEvidenceOut,
     FindingPage,
+    FindingSource,
+    FindingStatus,
     RunCreate,
     RunEvent,
     RunMapOut,
@@ -693,8 +698,10 @@ async def get_run_findings(
     severity: Severity | None = None,
     tool: ScanTool | None = None,
     rule_id: str | None = None,
+    source: FindingSource | None = None,
+    finding_status: FindingStatus | None = None,
 ) -> FindingPage:
-    """Return one page of a run's findings (unverified scanner leads in this phase) with the scan summary.
+    """Return one page of a run's findings (scanner leads, then agent hypotheses) with the scan and agent summary.
 
     Args:
         engine: Shared engine.
@@ -705,6 +712,8 @@ async def get_run_findings(
         severity: Only this severity, when given.
         tool: Only this scanner, when given.
         rule_id: Only this rule, when given.
+        source: Only scanner or only agent findings, when given.
+        finding_status: Only this status, when given.
 
     Returns:
         FindingPage. The summary counts describe the whole scan, not the filtered page.
@@ -725,12 +734,41 @@ async def get_run_findings(
                 "The run has no static scan yet",
                 {"run_id": str(run_id), "status": run.status.value},
             )
-        rows = await list_findings_page(conn, run_id, size + 1, after, severity, tool, rule_id)
+        rows = await list_findings_page(conn, run_id, size + 1, after, severity, tool, rule_id, source, finding_status)
     page = rows[:size]
     return FindingPage(
         run_id=run.id,
         commit_sha=run.commit_sha,
         scan=ScanSummary.model_validate(run.scan_summary),
+        agent_summary=run.agent_summary,
         items=page,
         next_cursor=encode_seq_cursor(page[-1].seq) if len(rows) > size else None,
+    )
+
+
+async def get_run_finding(engine: AsyncEngine, run_id: UUID, seq: int, settings: Settings) -> FindingDetail:
+    """Return one finding with its verification record (repro test, failure output, cited evidence).
+
+    Args:
+        engine: Shared engine.
+        run_id: Run ID.
+        seq: Finding ``seq``.
+        settings: Application settings.
+
+    Returns:
+        The finding; ``evidence`` is null for scanner leads.
+
+    Raises:
+        AppError: RUN_NOT_FOUND; FINDING_NOT_FOUND when the run has no finding with this ``seq``.
+    """
+    async with transaction(engine, settings) as conn:
+        run = await get_run(conn, run_id)
+        if run is None:
+            raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
+        found = await get_finding_with_evidence(conn, run_id, seq)
+    if found is None:
+        raise AppError(ErrorCode.FINDING_NOT_FOUND, "Finding not found", {"run_id": str(run_id), "seq": seq})
+    finding, evidence = found
+    return FindingDetail(
+        **finding.model_dump(), evidence=FindingEvidenceOut.model_validate(evidence) if evidence else None
     )

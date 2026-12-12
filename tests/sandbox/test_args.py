@@ -6,12 +6,16 @@ import pytest
 from app.core.config import Settings
 from app.sandbox.controller import (
     KILL_LEFTOVERS,
+    RESET_SCRIPT,
     build_create_args,
     build_exec_args,
+    build_files_tar,
     build_pytest_argv,
+    build_session_pytest_argv,
     container_labels,
     container_name,
     install_env,
+    safe_session_path,
 )
 
 RUN_ID = UUID("12345678-1234-5678-1234-567812345678")
@@ -174,3 +178,39 @@ def test_container_name_and_labels() -> None:
 def test_bad_attempt_token_is_refused(attempt: str) -> None:
     with pytest.raises(ValueError):
         container_name(RUN_ID, attempt)
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed"),
+    [
+        ("test_bugproof_repro.py", True),
+        ("pkg/module.py", True),
+        ("../escape.py", False),
+        ("/abs.py", False),
+        (".hidden/x.py", False),
+        ("pkg/.git/config", False),
+        ("pkg//x.py", False),
+        ("pkg/x.py\n", False),
+    ],
+)
+def test_safe_session_path(path: str, allowed: bool) -> None:
+    assert safe_session_path(path) is allowed
+
+
+def test_session_pytest_argv_kills_inside_the_container(settings: Settings) -> None:
+    argv = build_session_pytest_argv(settings, 60, ["test_bugproof_repro.py"])
+
+    assert argv[:4] == ["timeout", "-s", "KILL", "90"]
+    assert "--junitxml=/work/out/session.xml" in argv and "--timeout=60" in argv
+    assert argv[-1] == "test_bugproof_repro.py"
+
+
+def test_files_tar_refuses_unsafe_paths(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        build_files_tar({"../x.py": "x"}, tmp_path / "f.tar")
+
+
+def test_reset_script_keeps_only_the_venv_and_snapshot() -> None:
+    assert '"/work/venv|/work/.snapshot"' not in RESET_SCRIPT
+    assert 'case "$path" in /work/venv|/work/.snapshot) continue;; esac' in RESET_SCRIPT
+    assert "/dev/shm/*" in RESET_SCRIPT and '[ "$entries" = ".snapshot home out repo venv " ]' in RESET_SCRIPT

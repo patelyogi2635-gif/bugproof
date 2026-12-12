@@ -28,6 +28,7 @@ from app.llm.model import (
     LLMRequest,
     LLMResult,
     LLMRuntime,
+    ModelTier,
     ProbeResult,
     ProviderConfig,
     ProviderFailure,
@@ -95,16 +96,18 @@ PROBE_REQUEST = LLMRequest(
 
 
 def provider_configs(settings: Settings) -> list[ProviderConfig]:
-    """Build the provider chain in ``llm_provider_order``, skipping providers without an API key.
+    """Build the model chain in ``llm_provider_order``, skipping providers without an API key.
 
-    OpenRouter always gets ``data_collection: deny`` so it never routes to an endpoint that may store or train on
-    prompts, and ``require_parameters`` so it never silently drops ``response_format``.
+    Groq gets one entry per model: the main model, then ``llm_groq_small_model`` when set. Groq's rate limits are
+    per model, so the small model is a real fallback with its own limiter and breaker, under the same key and data
+    policy. OpenRouter always gets ``data_collection: deny`` so it never routes to an endpoint that may store or
+    train on prompts, and ``require_parameters`` so it never silently drops ``response_format``.
 
     Args:
         settings: Application settings.
 
     Returns:
-        Provider configurations in fallback order.
+        Model configurations in fallback order.
     """
     keys: dict[ProviderName, SecretStr | None] = {
         ProviderName.GROQ: settings.groq_api_key,
@@ -116,20 +119,45 @@ def provider_configs(settings: Settings) -> list[ProviderConfig]:
         key = keys[provider]
         if key is None or not key.get_secret_value():
             continue
-        configs.append(
-            ProviderConfig(
-                name=provider,
-                base_url=getattr(settings, f"llm_{provider.value}_base_url"),
-                model=getattr(settings, f"llm_{provider.value}_model"),
-                api_key=key,
-                rpm=getattr(settings, f"llm_{provider.value}_rpm"),
-                tpm=getattr(settings, f"llm_{provider.value}_tpm"),
-                json_schema=getattr(settings, f"llm_{provider.value}_json_schema"),
-                reasoning_effort=getattr(settings, f"llm_{provider.value}_reasoning_effort"),
-                extra_body=OPENROUTER_PRIVACY if provider == ProviderName.OPENROUTER else {},
-            )
+        config = ProviderConfig(
+            name=provider,
+            base_url=getattr(settings, f"llm_{provider.value}_base_url"),
+            model=getattr(settings, f"llm_{provider.value}_model"),
+            api_key=key,
+            rpm=getattr(settings, f"llm_{provider.value}_rpm"),
+            tpm=getattr(settings, f"llm_{provider.value}_tpm"),
+            json_schema=getattr(settings, f"llm_{provider.value}_json_schema"),
+            reasoning_effort=getattr(settings, f"llm_{provider.value}_reasoning_effort"),
+            extra_body=OPENROUTER_PRIVACY if provider == ProviderName.OPENROUTER else {},
         )
+        configs.append(config)
+        if provider == ProviderName.GROQ and settings.llm_groq_small_model is not None:
+            configs.append(
+                config.model_copy(
+                    update={
+                        "model": settings.llm_groq_small_model,
+                        "tier": ModelTier.SMALL,
+                        "rpm": settings.llm_groq_small_rpm,
+                        "tpm": settings.llm_groq_small_tpm,
+                    }
+                )
+            )
     return configs
+
+
+def ordered_providers(providers: list[ProviderState], tier: ModelTier) -> list[ProviderState]:
+    """Order the chain for one request: small-tier requests try the small models first, the rest keep the order.
+
+    Args:
+        providers: The runtime's chain.
+        tier: Tier the request asks for.
+
+    Returns:
+        The chain in the order to try.
+    """
+    if tier == ModelTier.MAIN:
+        return list(providers)
+    return sorted(providers, key=lambda state: state.config.tier != tier)
 
 
 def configured_secrets(settings: Settings) -> list[str]:
@@ -203,7 +231,10 @@ def build_llm_runtime(
     providers = [
         ProviderState(config=config, limiter=new_limiter(config, now)) for config in provider_configs(settings)
     ]
-    logger.info("llm_runtime_started", extra={"providers": [state.config.name.value for state in providers]})
+    logger.info(
+        "llm_runtime_started",
+        extra={"providers": [f"{state.config.name.value}:{state.config.model}" for state in providers]},
+    )
     return LLMRuntime(
         settings=settings,
         http=http,
@@ -884,7 +915,7 @@ async def call_provider(
             state.breaker.failures = max(state.breaker.failures, settings.llm_breaker_threshold)
             state.breaker.open_until = now + settings.llm_auth_cooldown_s
             state.breaker.probing = False
-            logger.error("llm_auth_failed", extra={"provider": config.name.value})
+            logger.error("llm_auth_failed", extra={"provider": config.name.value, "model": config.model})
             return outcome, attempts
         record_breaker_failure(state.breaker, now, settings.llm_breaker_threshold, settings.llm_breaker_cooldown_s)
         if outcome.status not in RETRYABLE_STATUS or retry == settings.llm_max_retries:
@@ -947,14 +978,15 @@ async def call_providers(
     if not runtime.providers:
         raise AppError(ErrorCode.LLM_UNAVAILABLE, NO_PROVIDER_MESSAGE, {"reason": "no_provider_configured"})
     failures: list[ProviderFailure] = []
-    for state in runtime.providers:
+    for state in ordered_providers(runtime.providers, request.tier):
         name = state.config.name
+        model = state.config.model
         reason = skip_reason(state, prompt_tokens + max_tokens, runtime.clock())
         if reason is None and not begin_breaker_call(state.breaker, runtime.clock()):
             reason = "circuit_open"
         if reason is not None:
-            logger.info("llm_provider_skipped", extra={"provider": name.value, "reason": reason})
-            failures.append(ProviderFailure(provider=name, status=reason))
+            logger.info("llm_provider_skipped", extra={"provider": name.value, "model": model, "reason": reason})
+            failures.append(ProviderFailure(provider=name, model=model, status=reason))
             continue
         try:
             outcome, attempts = await call_provider(runtime, state, request, budget, prompt_tokens, max_tokens)
@@ -966,6 +998,7 @@ async def call_providers(
         failures.append(
             ProviderFailure(
                 provider=name,
+                model=model,
                 status=outcome.status.value,
                 error_code=outcome.error_code,
                 attempts=attempts,

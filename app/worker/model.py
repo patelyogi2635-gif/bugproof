@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agent.model import AgentSummary
 from app.sandbox.model import SandboxReport
 from app.scanners.model import ScanReport
 
@@ -35,6 +36,7 @@ class PipelineResult(BaseModel):
     map_cached: bool = False
     baseline: SandboxReport | None = None
     scan: ScanReport | None = None
+    agent: AgentSummary | None = None
 
 
 class JobOutcome(BaseModel):

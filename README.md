@@ -20,13 +20,29 @@ uv run uvicorn app.main:create_app --factory --reload
 
 Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.
 
-In a second terminal, start the worker that executes runs (clone the pinned commit, build the repo map, run the repo's own tests in the sandbox). It checks Docker, the sandbox image and the proxy network first and exits with code 2 if one is missing:
+In a second terminal, start the worker that executes runs (clone the pinned commit, build the repo map, run the repo's own tests in the sandbox, scan, then hunt and verify bugs with the LLM). It checks Docker, the sandbox image and the proxy network first and exits with code 2 if one is missing:
 
 ```powershell
 uv run python -m app.worker
 ```
 
-Create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, and the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests). Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
+Create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests), findings with `GET /runs/<id>/findings?source=agent&status=confirmed`, and one finding's proof (cited evidence, repro test, failure output) with `GET /runs/<id>/findings/<seq>`. Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
+
+## How a bug gets confirmed
+
+After the baseline and the static scan, an agent graph runs in the worker:
+
+```mermaid
+flowchart LR
+    hunt -->|budget, deadline or no hypotheses| report
+    hunt --> triage
+    triage -->|stopped| report
+    triage --> verify
+    verify --> report
+    verify -.->|Phase 7b| fix -.-> report
+```
+
+The hunter reads the repo map, scanner leads and the test baseline (read-only tools only) and proposes hypotheses. Each one cites evidence (a docstring, type hint, test, comment or README line, or a Python language rule) and predicts what the buggy code actually returns or raises. The verifier writes a small pytest file and runs it against the original code in the sandbox container that ran the baseline. Before each run the repo is restored and scratch space is wiped, and after it the environment is checked for tampering. A finding is **confirmed** only when the test fails twice and its output shows the predicted actual value. Every other outcome is **rejected** with a reason (`unexpected_failure`, `collection_error`, `passes`, ...), and findings the budget did not reach stay **unverified**. See `docs/ARCHITECTURE.md` and decisions 114-128.
 
 ## Tests
 
@@ -39,4 +55,4 @@ Tests never read `.env`; they only need `BUGPROOF_TEST_DATABASE_URL`. Docker tes
 
 Run a repository's tests in the sandbox by hand: `uv run python -m app.sandbox <repo folder>` (`--json` for the full report, `--sweep` to remove leftover sandbox containers).
 
-Send a test prompt through the LLM layer (needs `BUGPROOF_GROQ_API_KEY` and/or `BUGPROOF_OPENROUTER_API_KEY` in `.env`): `uv run python -m app.llm "What is 2 + 2?"` (`--provider groq|openrouter` to use one provider, `--schema` for validated structured output, `--untrusted <file>` to attach a file as untrusted content, `--json` for machine-readable output, `--probe-openrouter` to find free OpenRouter models that answer with `data_collection: deny`). The LLM smoke tests (`-m network`) run only when `BUGPROOF_TEST_GROQ_API_KEY` / `BUGPROOF_TEST_OPENROUTER_API_KEY` are set.
+Send a test prompt through the LLM layer (needs `BUGPROOF_GROQ_API_KEY` and/or `BUGPROOF_OPENROUTER_API_KEY` in `.env`): `uv run python -m app.llm "What is 2 + 2?"` (`--provider groq|openrouter` to use one provider, `--schema` for validated structured output, `--untrusted <file>` to attach a file as untrusted content, `--json` for machine-readable output, `--probe-openrouter` to find free OpenRouter models that answer with `data_collection: deny`). The LLM smoke tests (`-m network`) run only when `BUGPROOF_TEST_GROQ_API_KEY` / `BUGPROOF_TEST_OPENROUTER_API_KEY` are set. With the Groq key, Postgres and Docker, `uv run pytest tests/agent/test_agent_network.py -m network` runs the whole agent with real Groq on the seeded fixture `tests/agent/fixtures/seeded/` and expects its off-by-one bug to be confirmed.
