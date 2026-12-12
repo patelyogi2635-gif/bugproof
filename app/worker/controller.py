@@ -20,10 +20,18 @@ from app.agent.model import (
     AgentPhase,
     AgentStore,
     AgentSummary,
+    FixResult,
+    FixStatus,
     HypothesisRecord,
     Verdict,
 )
-from app.agent.repository import load_agent_progress, store_agent_summary, store_hypotheses, store_verdict
+from app.agent.repository import (
+    load_agent_progress,
+    store_agent_summary,
+    store_fix,
+    store_hypotheses,
+    store_verdict,
+)
 from app.core.config import Settings, heartbeat_interval_s
 from app.core.db import transaction
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
@@ -524,6 +532,23 @@ def agent_store(engine: AsyncEngine, run: RunRecord, settings: Settings) -> Agen
                 },
             )
 
+    async def save_fix(fix: FixResult) -> None:
+        async with transaction(engine, settings) as conn:
+            await hold_run_lease(conn, run.id, run.lease_token)
+            await store_fix(conn, run.id, fix)
+            await append_event(
+                conn,
+                run.id,
+                EventType.FINDING_FIXED,
+                {
+                    "seq": fix.seq,
+                    "status": fix.status.value,
+                    "reason": fix.reason.value if fix.reason else None,
+                    "attempts": fix.attempts,
+                    "flagged": fix.status == FixStatus.FIXED and bool(fix.warnings),
+                },
+            )
+
     async def save_summary(summary: AgentSummary) -> None:
         async with transaction(engine, settings) as conn:
             await hold_run_lease(conn, run.id, run.lease_token)
@@ -534,7 +559,11 @@ def agent_store(engine: AsyncEngine, run: RunRecord, settings: Settings) -> Agen
         await emit(engine, run, settings, event_type, data)
 
     return AgentStore(
-        save_hypotheses=save_hypotheses, save_verdict=save_verdict, save_summary=save_summary, emit=emit_event
+        save_hypotheses=save_hypotheses,
+        save_verdict=save_verdict,
+        save_fix=save_fix,
+        save_summary=save_summary,
+        emit=emit_event,
     )
 
 
@@ -559,7 +588,7 @@ def agent_skip_reason(session: SandboxSession, runtime: LLMRuntime, settings: Se
 
 
 def make_agent(runtime: LLMRuntime, clock: Callable[[], float] = time.monotonic) -> AgentStep:
-    """Build the agent step: hunt, triage and verify, resuming from what earlier attempts stored.
+    """Build the agent step: hunt, triage, verify and fix, resuming from what earlier attempts stored.
 
     Args:
         runtime: The process's LLM runtime.
@@ -599,6 +628,7 @@ def make_agent(runtime: LLMRuntime, clock: Callable[[], float] = time.monotonic)
             scan_findings=scan.findings,
             baseline=session.report,
             run_repro=partial(run_in_session, session, settings),
+            run_suite=partial(run_suite_in_session, session, settings),
             store=store,
             deadline=clock() + settings.agent_verify_timeout_s,
             clock=clock,
@@ -629,6 +659,24 @@ async def run_in_session(
     return await exec_in_session(session, files, targets, timeout_s, settings)
 
 
+async def run_suite_in_session(
+    session: SandboxSession, settings: Settings, files: dict[str, str]
+) -> SessionExec | None:
+    """Run the repository's whole test suite in the session with some files replaced, under the baseline's limits.
+
+    Args:
+        session: Live session.
+        settings: Application settings (``sandbox_test_timeout_s``, ``sandbox_per_test_timeout_s``).
+        files: Patched files.
+
+    Returns:
+        The session run, or None when the session can no longer be used.
+    """
+    return await exec_in_session(
+        session, files, [], settings.sandbox_test_timeout_s, settings, settings.sandbox_per_test_timeout_s
+    )
+
+
 async def run_pipeline(
     run: RunRecord,
     workspace: Path,
@@ -642,7 +690,7 @@ async def run_pipeline(
     mapper: Mapper = map_repo,
 ) -> PipelineResult:
     """Pipeline: clone the pinned commit, load or build its repo map, take the test baseline in a sandbox session,
-    run the static scan in its own container, then let the agent hunt and verify bugs in the still-open session.
+    run the static scan in its own container, then let the agent hunt, verify and fix bugs in the still-open session.
 
     The baseline and the scan are stored as soon as they are known (fenced checkpoints), so the agent's findings
     come after the scan's in ``seq`` order and a retried attempt can resume the agent. A failing install, failing

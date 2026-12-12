@@ -18,6 +18,8 @@ from app.agent.model import (
     AgentState,
     AgentSummary,
     BugHypothesis,
+    FixResult,
+    FixStatus,
     HunterTurn,
     HypothesisRecord,
     StopReason,
@@ -27,6 +29,7 @@ from app.agent.model import (
 from app.core.config import Settings
 from app.llm.model import ChatMessage, Role
 from app.repomap.model import RepoMap
+from app.runs.model import FindingStatus
 from tests.agent.fakes import (
     CHUNK_HYPOTHESIS,
     WRONG_EXPECTATION_HYPOTHESIS,
@@ -76,9 +79,40 @@ def test_transition_table(node: AgentNode, stopped: bool, has_hypotheses: bool, 
 def test_every_node_but_end_has_a_fallback_row() -> None:
     sources = {source for source, condition, _ in TRANSITIONS if condition.value == "always"}
 
-    assert sources == {AgentNode.HUNT, AgentNode.TRIAGE, AgentNode.VERIFY, AgentNode.REPORT}
+    assert sources == {AgentNode.HUNT, AgentNode.TRIAGE, AgentNode.VERIFY, AgentNode.FIX, AgentNode.REPORT}
     with pytest.raises(ValueError):
         next_node(AgentState(node=AgentNode.END))
+
+
+def confirmed_record(fixed: bool = False) -> HypothesisRecord:
+    [record] = records_of(CHUNK_HYPOTHESIS)
+    fix = FixResult(seq=11, status=FixStatus.FIXED) if fixed else None
+    return record.model_copy(
+        update={"seq": 11, "selected": True, "status": FindingStatus.CONFIRMED, "repro_test": "code", "fix": fix}
+    )
+
+
+@pytest.mark.parametrize(
+    ("stop", "fix_enabled", "already_fixed", "expected"),
+    [
+        (None, True, False, AgentNode.FIX),
+        (StopReason.DEADLINE, True, False, AgentNode.FIX),
+        (StopReason.TOKEN_BUDGET, True, False, AgentNode.REPORT),
+        (StopReason.LLM_CALL_LIMIT, True, False, AgentNode.REPORT),
+        (StopReason.SANDBOX_UNUSABLE, True, False, AgentNode.REPORT),
+        (None, False, False, AgentNode.REPORT),
+        (None, True, True, AgentNode.REPORT),
+    ],
+)
+def test_verify_goes_to_fix_only_when_a_confirmed_bug_can_be_fixed(
+    stop: StopReason | None, fix_enabled: bool, already_fixed: bool, expected: AgentNode
+) -> None:
+    state = AgentState(
+        node=AgentNode.VERIFY, hypotheses=[confirmed_record(already_fixed)], stop_reason=stop, fix_enabled=fix_enabled
+    )
+
+    assert next_node(state) == expected
+    assert next_node(state.model_copy(update={"node": AgentNode.FIX})) == AgentNode.REPORT
 
 
 def test_prepare_drops_repeats_test_files_and_lines_past_the_end() -> None:

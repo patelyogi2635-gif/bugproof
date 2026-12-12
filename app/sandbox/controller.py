@@ -1614,6 +1614,9 @@ def safe_session_path(path: str) -> bool:
 def build_files_tar(files: dict[str, str], dest: Path) -> None:
     """Write text files into a tar for ``docker exec ... tar -x`` (blocking).
 
+    Members get the current time, not ``TAR_MTIME``: a patched source file must never match a cached ``.pyc`` of
+    the original by modification time and size.
+
     Args:
         files: Relative path to UTF-8 text.
         dest: Tar file to write.
@@ -1621,6 +1624,7 @@ def build_files_tar(files: dict[str, str], dest: Path) -> None:
     Raises:
         ValueError: When a path is not safe (callers validate first; this is a programming error).
     """
+    now = int(time.time())
     with tarfile.open(dest, "w", format=tarfile.PAX_FORMAT) as archive:
         for path, text in sorted(files.items()):
             if not safe_session_path(path):
@@ -1629,7 +1633,7 @@ def build_files_tar(files: dict[str, str], dest: Path) -> None:
             member = tarfile.TarInfo(path)
             member.size = len(data)
             member.mode = 0o644
-            member.mtime = TAR_MTIME
+            member.mtime = now
             archive.addfile(member, io.BytesIO(data))
 
 
@@ -1660,13 +1664,16 @@ async def write_session_files(session: SandboxSession, files: dict[str, str], se
         await asyncio.to_thread(tar_path.unlink, True)
 
 
-def build_session_pytest_argv(settings: Settings, timeout_s: float, targets: list[str]) -> list[str]:
+def build_session_pytest_argv(
+    settings: Settings, timeout_s: float, targets: list[str], per_test_timeout_s: float | None = None
+) -> list[str]:
     """Build the pytest command of one session run, killed inside the container when it overruns.
 
     Args:
         settings: Application settings.
-        timeout_s: Wall-clock limit; each test gets the same limit through pytest-timeout.
+        timeout_s: Wall-clock limit of the whole run.
         targets: Test files or node IDs; empty for the whole suite.
+        per_test_timeout_s: pytest-timeout limit per test; ``timeout_s`` when None.
 
     Returns:
         The command inside the container.
@@ -1680,7 +1687,7 @@ def build_session_pytest_argv(settings: Settings, timeout_s: float, targets: lis
         f"--junitxml={SESSION_JUNIT_PATH}",
         "-o",
         "junit_family=xunit2",
-        f"--timeout={timeout_s:g}",
+        f"--timeout={per_test_timeout_s or timeout_s:g}",
         "--timeout-method=signal",
         "--color=no",
         "-q",
@@ -1740,7 +1747,12 @@ async def ensure_clean(session: SandboxSession, settings: Settings) -> bool:
 
 
 async def exec_in_session(
-    session: SandboxSession, files: dict[str, str], targets: list[str], timeout_s: float, settings: Settings
+    session: SandboxSession,
+    files: dict[str, str],
+    targets: list[str],
+    timeout_s: float,
+    settings: Settings,
+    per_test_timeout_s: float | None = None,
 ) -> SessionExec | None:
     """Run pytest once in the session, on a workspace reset to the snapshot, then check for tampering.
 
@@ -1750,10 +1762,11 @@ async def exec_in_session(
 
     Args:
         session: Live session.
-        files: Files to add to the repository first (relative path to text).
+        files: Files to add to or replace in the repository first (relative path to text).
         targets: Test files or node IDs; empty for the whole suite.
         timeout_s: Wall-clock limit of this run.
         settings: Application settings.
+        per_test_timeout_s: Limit per test; ``timeout_s`` when None.
 
     Returns:
         The run's result, or None when the session can no longer be used.
@@ -1766,7 +1779,7 @@ async def exec_in_session(
             return None
         session.execs += 1
         await write_session_files(session, files, settings)
-        argv = build_session_pytest_argv(settings, timeout_s, targets)
+        argv = build_session_pytest_argv(settings, timeout_s, targets, per_test_timeout_s)
         args = build_exec_args(session.name, argv, settings, workdir=REPO_DIR)
         result = await docker(args, settings, timeout_s=timeout_s + 2 * settings.sandbox_control_timeout_s)
         timed_out = result.timed_out or result.exit_code in SIGKILL_EXIT_CODES

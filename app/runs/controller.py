@@ -27,6 +27,7 @@ from app.runs.model import (
     EventType,
     FindingDetail,
     FindingEvidenceOut,
+    FindingFixOut,
     FindingPage,
     FindingSource,
     FindingStatus,
@@ -756,7 +757,7 @@ async def get_run_finding(engine: AsyncEngine, run_id: UUID, seq: int, settings:
         settings: Application settings.
 
     Returns:
-        The finding; ``evidence`` is null for scanner leads.
+        The finding; ``evidence`` is null for scanner leads, ``fix`` when the fixer never handled it.
 
     Raises:
         AppError: RUN_NOT_FOUND; FINDING_NOT_FOUND when the run has no finding with this ``seq``.
@@ -768,7 +769,9 @@ async def get_run_finding(engine: AsyncEngine, run_id: UUID, seq: int, settings:
         found = await get_finding_with_evidence(conn, run_id, seq)
     if found is None:
         raise AppError(ErrorCode.FINDING_NOT_FOUND, "Finding not found", {"run_id": str(run_id), "seq": seq})
-    finding, evidence = found
+    finding, evidence, fix = found
     return FindingDetail(
-        **finding.model_dump(), evidence=FindingEvidenceOut.model_validate(evidence) if evidence else None
+        **finding.model_dump(),
+        evidence=FindingEvidenceOut.model_validate(evidence) if evidence else None,
+        fix=FindingFixOut.model_validate(fix) if fix else None,
     )

@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.agent.model import AgentContext, AgentStore, AgentSummary, HypothesisRecord, Verdict
+from app.agent.model import AgentContext, AgentStore, AgentSummary, FixResult, HypothesisRecord, Verdict
 from app.core.config import Settings
 from app.llm.model import RunBudget
 from app.repomap.controller import build_repo_map
@@ -20,6 +20,7 @@ from app.sandbox.model import (
     TestOutcome,
 )
 from tests.llm.fakes import chat_reply, fake_llm, llm_settings
+from tests.sandbox.docker_helpers import small_settings
 
 SEEDED = Path(__file__).parent / "fixtures" / "seeded"
 FIRST_AGENT_SEQ = 11
@@ -198,6 +199,7 @@ class MemoryStore(BaseModel):
     hypotheses: list[HypothesisRecord] = Field(default_factory=list)
     summaries: list[AgentSummary] = Field(default_factory=list)
     verdicts: list[Verdict] = Field(default_factory=list)
+    fixes: list[FixResult] = Field(default_factory=list)
     events: list[tuple[str, dict]] = Field(default_factory=list)
 
 
@@ -222,16 +224,38 @@ def memory_store(memory: MemoryStore) -> AgentStore:
     async def save_verdict(verdict: Verdict) -> None:
         memory.verdicts.append(verdict)
 
+    async def save_fix(fix: FixResult) -> None:
+        memory.fixes.append(fix)
+
     async def save_summary(summary: AgentSummary) -> None:
         memory.summaries.append(summary)
 
     async def emit(event_type: str, data: dict) -> None:
         memory.events.append((str(event_type), data))
 
-    return AgentStore(save_hypotheses=save_hypotheses, save_verdict=save_verdict, save_summary=save_summary, emit=emit)
+    return AgentStore(
+        save_hypotheses=save_hypotheses,
+        save_verdict=save_verdict,
+        save_fix=save_fix,
+        save_summary=save_summary,
+        emit=emit,
+    )
 
 
 Runner = Callable[[dict[str, str], list[str], float], Awaitable[SessionExec | None]]
+SuiteRunner = Callable[[dict[str, str]], Awaitable[SessionExec | None]]
+
+
+async def no_suite(files: dict[str, str]) -> SessionExec | None:
+    """A suite runner for tests that never fix anything.
+
+    Args:
+        files: Patched files.
+
+    Raises:
+        AssertionError: Always; the suite must not run.
+    """
+    raise AssertionError("the full suite ran in a test that does not fix")
 
 
 def scripted_runner(outcomes: dict[str, SessionExec], calls: list[str]) -> Runner:
@@ -254,7 +278,7 @@ def scripted_runner(outcomes: dict[str, SessionExec], calls: list[str]) -> Runne
 
 
 def agent_settings(**overrides: Any) -> Settings:
-    """LLM test settings plus small agent limits.
+    """LLM test settings plus small agent limits; the fixer is off unless a test turns it on.
 
     Args:
         **overrides: Setting overrides.
@@ -262,7 +286,22 @@ def agent_settings(**overrides: Any) -> Settings:
     Returns:
         Settings.
     """
-    return llm_settings(**{"agent_llm_concurrency": 1, **overrides})
+    return llm_settings(**{"agent_llm_concurrency": 1, "agent_fix_enabled": False, **overrides})
+
+
+def network_test_settings(tmp_path: Path, groq_key: str) -> Settings:
+    """Settings for the real-Groq end-to-end test: small sandbox limits, Groq only, both Groq models.
+
+    Args:
+        tmp_path: Test folder; workspaces go under it.
+        groq_key: Groq API key.
+
+    Returns:
+        Settings that never read the environment file.
+    """
+    return small_settings(
+        tmp_path / "workspaces", groq_api_key=groq_key, llm_provider_order=("groq",), worker_poll_interval_s=0.2
+    )
 
 
 def seeded_map(settings: Settings) -> RepoMap:
@@ -292,6 +331,8 @@ def build_context(
     memory: MemoryStore,
     settings: Settings | None = None,
     budget_limit: int = 200_000,
+    suite: SuiteRunner = no_suite,
+    baseline: SandboxReport | None = None,
 ) -> tuple[AgentContext, Any]:
     """Build an agent context on the seeded fixture with a scripted LLM, a scripted runner and an in-memory store.
 
@@ -301,6 +342,8 @@ def build_context(
         memory: In-memory store.
         settings: Settings; ``agent_settings()`` when None.
         budget_limit: Token budget.
+        suite: Full-suite runner (the fixer's second check).
+        baseline: Baseline; ``passing_baseline()`` when None.
 
     Returns:
         The context and the fake LLM (for its requests and records).
@@ -313,8 +356,9 @@ def build_context(
         budget=RunBudget(run_id=None, limit=budget_limit),
         repo_dir=SEEDED,
         repo_map=seeded_map(settings),
-        baseline=passing_baseline(),
+        baseline=baseline or passing_baseline(),
         run_repro=runner,
+        run_suite=suite,
         store=memory_store(memory),
         deadline=1e12,
         clock=lambda: 0.0,

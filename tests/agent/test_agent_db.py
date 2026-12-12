@@ -15,13 +15,18 @@ from app.agent.model import (
     AgentSummary,
     BugHypothesis,
     CitedEvidence,
+    CodeEdit,
     FailureKind,
+    FixReason,
+    FixResult,
+    FixStatus,
     HypothesisRecord,
     RejectReason,
     ReproCheck,
+    SuiteCheck,
     Verdict,
 )
-from app.agent.repository import finding_evidence, load_agent_progress
+from app.agent.repository import finding_evidence, finding_fixes, load_agent_progress
 from app.core.config import Settings
 from app.core.db import transaction
 from app.core.errors import AppError, ErrorCode
@@ -250,3 +255,94 @@ async def test_evidence_checks(db_engine: AsyncEngine, settings: Settings, value
             await conn.execute(
                 insert(finding_evidence).values(finding_id=finding_id, run_id=run.id, hypothesis={}, **values)
             )
+
+
+def chunk_fix(seq: int, **changes: object) -> FixResult:
+    fields: dict = {
+        "seq": seq,
+        "status": FixStatus.FIXED,
+        "attempts": 2,
+        "edits": [CodeEdit(file="seeded/chunks.py", search="len(items) - size + 1", replace="len(items)")],
+        "diff": "--- a/seeded/chunks.py\n+++ b/seeded/chunks.py\n",
+        "rationale": "the range stopped early",
+        "suite": SuiteCheck(ok=True, total=2, passed=2, baseline_passed=2),
+        "warnings": ["seeded/chunks.py: adds the repro test's value [[1, 2], [3, 4], [5]] as a literal"],
+    }
+    return FixResult(**{**fields, **changes})
+
+
+async def confirmed_claim(engine: AsyncEngine, settings: Settings) -> tuple[RunRecord, int]:
+    run = await scanned_claim(engine, settings)
+    store = agent_store(engine, run, settings)
+    seq = min((await store.save_hypotheses(ranked_records(), verify_summary())).values())
+    await store.save_verdict(chunk_verdict(seq))
+    return run, seq
+
+
+async def test_fix_round_trip(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
+    run, seq = await confirmed_claim(db_engine, settings)
+    fix = chunk_fix(seq)
+
+    await agent_store(db_engine, run, settings).save_fix(fix)
+
+    async with transaction(db_engine, settings) as conn:
+        _, loaded = await load_agent_progress(conn, run.id)
+        events = await list_events(conn, run.id, 0, 200)
+    assert (loaded[0].status, loaded[0].fix) == (FindingStatus.FIXED, fix)
+    assert loaded[0].repro_test == CHUNK_REPRO and "BUGPROOF_ACTUAL" in (loaded[0].verify_output or "")
+    assert events[-1].type == EventType.FINDING_FIXED
+    assert events[-1].data == {"seq": seq, "status": "fixed", "reason": None, "attempts": 2, "flagged": True}
+    detail = (await api.get(f"/runs/{run.id}/findings/{seq}")).json()
+    assert detail["status"] == "fixed" and detail["fix"]["status"] == "fixed"
+    assert detail["fix"]["edits"][0]["replace"] == "len(items)" and detail["fix"]["suite"]["ok"] is True
+    assert detail["fix"]["warnings"] == fix.warnings
+    fixed = (await api.get(f"/runs/{run.id}/findings", params={"status": "fixed"})).json()
+    assert [item["seq"] for item in fixed["items"]] == [seq]
+    scanner = (await api.get(f"/runs/{run.id}/findings/1")).json()
+    assert scanner["fix"] is None
+
+
+async def test_a_failed_fix_keeps_the_finding_confirmed_and_a_retry_replaces_it(
+    db_engine: AsyncEngine, settings: Settings
+) -> None:
+    run, seq = await confirmed_claim(db_engine, settings)
+    store = agent_store(db_engine, run, settings)
+    failed = FixResult(seq=seq, status=FixStatus.FAILED, reason=FixReason.REGRESSION, attempts=3, output="t::a")
+
+    await store.save_fix(failed)
+    async with transaction(db_engine, settings) as conn:
+        _, after_failure = await load_agent_progress(conn, run.id)
+    await store.save_fix(chunk_fix(seq))
+    async with transaction(db_engine, settings) as conn:
+        _, after_retry = await load_agent_progress(conn, run.id)
+        rows = (await conn.execute(select(func.count()).select_from(finding_fixes))).scalar_one()
+
+    assert (after_failure[0].status, after_failure[0].fix) == (FindingStatus.CONFIRMED, failed)
+    assert after_retry[0].status == FindingStatus.FIXED and after_retry[0].fix == chunk_fix(seq)
+    assert rows == 1
+
+
+async def test_lost_lease_stores_no_fix(db_engine: AsyncEngine, settings: Settings) -> None:
+    run, seq = await confirmed_claim(db_engine, settings)
+    stale = agent_store(db_engine, run.model_copy(update={"lease_token": uuid4()}), settings)
+
+    with pytest.raises(AppError) as caught:
+        await stale.save_fix(chunk_fix(seq))
+
+    assert caught.value.code == ErrorCode.LEASE_LOST
+    async with transaction(db_engine, settings) as conn:
+        _, loaded = await load_agent_progress(conn, run.id)
+    assert (loaded[0].status, loaded[0].fix) == (FindingStatus.CONFIRMED, None)
+
+
+@pytest.mark.parametrize("values", [{"status": "maybe"}, {"status": "fixed", "attempts": -1}])
+async def test_fix_checks(db_engine: AsyncEngine, settings: Settings, values: dict) -> None:
+    run, seq = await confirmed_claim(db_engine, settings)
+    async with transaction(db_engine, settings) as conn:
+        finding_id = (
+            await conn.execute(select(findings.c.id).where(findings.c.run_id == run.id, findings.c.seq == seq))
+        ).scalar_one()
+
+    with pytest.raises(IntegrityError):
+        async with transaction(db_engine, settings) as conn:
+            await conn.execute(insert(finding_fixes).values(finding_id=finding_id, run_id=run.id, **values))

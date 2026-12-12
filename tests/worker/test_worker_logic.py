@@ -79,7 +79,7 @@ def test_default_settings_respect_the_timeout_order() -> None:
         {"clone_timeout_s": 700.0, "run_job_timeout_s": 600.0},
         {"worker_lease_s": 30.0, "worker_lease_safety_margin_s": 20.0},
         {"run_job_timeout_s": 700.0},
-        {"sandbox_install_timeout_s": 500.0},
+        {"sandbox_install_timeout_s": 600.0},
     ],
 )
 def test_unsafe_timeout_order_is_rejected(overrides: dict) -> None:

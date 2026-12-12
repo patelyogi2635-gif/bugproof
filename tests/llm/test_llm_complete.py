@@ -183,7 +183,8 @@ async def test_all_providers_down_raises_llm_unavailable() -> None:
     assert caught.value.details["retry_after_s"] == 12
 
 
-async def test_no_configured_provider_fails_cleanly() -> None:
+async def test_no_configured_provider_fails_cleanly(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="app.llm.controller")
     fake = fake_llm({}, llm_settings(groq_api_key=None, openrouter_api_key=None))
 
     with pytest.raises(AppError) as caught:
@@ -191,6 +192,12 @@ async def test_no_configured_provider_fails_cleanly() -> None:
 
     assert caught.value.code == ErrorCode.LLM_UNAVAILABLE
     assert caught.value.details == {"reason": "no_provider_configured"}
+    logged = [record for record in caplog.records if record.getMessage() == "llm_no_providers_configured"]
+    assert len(logged) == 1
+    assert logged[0].levelno == logging.ERROR
+    assert logged[0].provider_order == ["groq", "openrouter"]
+    assert logged[0].step == "test"
+    assert fake.requests == []
 
 
 async def test_auth_failure_opens_the_breaker_for_the_auth_cooldown() -> None:

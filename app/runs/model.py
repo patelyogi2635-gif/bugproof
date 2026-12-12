@@ -41,6 +41,7 @@ class EventType(StrEnum):
     SCAN_READY = "scan_ready"
     HYPOTHESES_READY = "hypotheses_ready"
     FINDING_VERIFIED = "finding_verified"
+    FINDING_FIXED = "finding_fixed"
     AGENT_FINISHED = "agent_finished"
 
 
@@ -195,8 +196,23 @@ class FindingEvidenceOut(BaseModel):
     verify_attempts: int = 0
 
 
+class FindingFixOut(BaseModel):
+    status: str = Field(description="`fixed` when a patch passed the repro and the full suite, else `failed`.")
+    reason: str | None = Field(default=None, description="Why the last attempt failed, when it did.")
+    attempts: int = 0
+    edits: list[dict[str, Any]] = Field(default_factory=list, description="Accepted search/replace edits, in order.")
+    diff: str | None = Field(default=None, description="Unified diff of the accepted patch.")
+    rationale: str | None = None
+    suite: dict[str, Any] | None = Field(
+        default=None, description="Full suite after the patch, compared to the baseline."
+    )
+    warnings: list[str] = Field(default_factory=list, description="Review hints, e.g. a patch that may special-case.")
+    output: str | None = Field(default=None, description="Failure output of the last failed attempt (capped).")
+
+
 class FindingDetail(FindingOut):
     evidence: FindingEvidenceOut | None = Field(default=None, description="Verification record; null for scan leads.")
+    fix: FindingFixOut | None = Field(default=None, description="Fixer record; null when no fix was attempted.")
 
 
 class FindingPage(BaseModel):

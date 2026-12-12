@@ -130,6 +130,7 @@ class ProviderState(BaseModel):
     limiter: LimiterState
     breaker: BreakerState = Field(default_factory=BreakerState)
     paused_until: float = 0.0
+    json_schema_refused: set[str] = Field(default_factory=set)
 
 
 class RunBudget(BaseModel):

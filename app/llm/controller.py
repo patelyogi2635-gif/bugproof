@@ -863,6 +863,24 @@ def attempt_record(
     )
 
 
+def uses_json_schema(state: ProviderState, request: LLMRequest) -> bool:
+    """Tell whether a request goes to a provider with ``response_format: json_schema``.
+
+    Args:
+        state: Provider state.
+        request: LLM request.
+
+    Returns:
+        True when the request has a schema, the provider is configured for json_schema, and the provider has not
+        refused this schema before in this process.
+    """
+    return (
+        state.config.json_schema
+        and request.response_schema is not None
+        and request.response_schema_name not in state.json_schema_refused
+    )
+
+
 async def call_provider(
     runtime: LLMRuntime,
     state: ProviderState,
@@ -874,7 +892,8 @@ async def call_provider(
     """Call one provider, retrying timeouts and server errors with backoff.
 
     A 429 pauses the provider until its Retry-After and returns at once so the caller can fall back; 401/403 opens
-    the breaker for ``llm_auth_cooldown_s``; other 4xx return at once.
+    the breaker for ``llm_auth_cooldown_s``; other 4xx return at once. A 400 to a json_schema request returns
+    without a breaker failure, because the caller retries it in JSON mode (``call_with_schema_fallback``).
 
     Args:
         runtime: LLM runtime.
@@ -888,7 +907,8 @@ async def call_provider(
         ``(last outcome, HTTP attempts made)``.
     """
     settings = runtime.settings
-    config = state.config
+    schema_mode = uses_json_schema(state, request)
+    config = state.config.model_copy(update={"json_schema": schema_mode})
     estimate = prompt_tokens + max_tokens
     body = build_request_body(config, request, max_tokens)
     outcome = AttemptOutcome(status=CallStatus.RATE_LIMITED, error_code="local_limit")
@@ -917,6 +937,8 @@ async def call_provider(
             state.breaker.probing = False
             logger.error("llm_auth_failed", extra={"provider": config.name.value, "model": config.model})
             return outcome, attempts
+        if outcome.status == CallStatus.BAD_REQUEST and schema_mode:
+            return outcome, attempts
         record_breaker_failure(state.breaker, now, settings.llm_breaker_threshold, settings.llm_breaker_cooldown_s)
         if outcome.status not in RETRYABLE_STATUS or retry == settings.llm_max_retries:
             return outcome, attempts
@@ -929,6 +951,52 @@ async def call_provider(
             return outcome, attempts
         await runtime.sleep(delay)
     return outcome, attempts
+
+
+async def call_with_schema_fallback(
+    runtime: LLMRuntime,
+    state: ProviderState,
+    request: LLMRequest,
+    budget: RunBudget,
+    prompt_tokens: int,
+    max_tokens: int,
+) -> tuple[AttemptOutcome, int]:
+    """Call one provider; when it answers a json_schema request with 400, retry once in JSON mode.
+
+    Groq's best-effort json_schema mode validates the model's answer on its side and returns 400
+    (``json_validate_failed``) instead of the answer when it does not match, and some providers reject parts of a
+    schema. JSON mode puts the schema in a system message and leaves validation and the repair turn to
+    ``complete_structured``. The refusal is remembered per provider and schema name for the life of the process, so
+    later calls skip the wasted request.
+
+    Args:
+        runtime: LLM runtime.
+        state: Provider state.
+        request: LLM request.
+        budget: Run budget.
+        prompt_tokens: Estimated prompt tokens.
+        max_tokens: Output token limit.
+
+    Returns:
+        ``(last outcome, HTTP attempts made)``.
+    """
+    schema_mode = uses_json_schema(state, request)
+    outcome, attempts = await call_provider(runtime, state, request, budget, prompt_tokens, max_tokens)
+    if not (schema_mode and outcome.status == CallStatus.BAD_REQUEST):
+        return outcome, attempts
+    state.json_schema_refused.add(request.response_schema_name)
+    logger.warning(
+        "llm_json_schema_refused",
+        extra={
+            "provider": state.config.name.value,
+            "model": state.config.model,
+            "schema": request.response_schema_name,
+            "error_code": outcome.error_code,
+            "step": request.step,
+        },
+    )
+    retried, more = await call_provider(runtime, state, request, budget, prompt_tokens, max_tokens)
+    return retried, attempts + more
 
 
 def unavailable_error(runtime: LLMRuntime, failures: list[ProviderFailure]) -> AppError:
@@ -976,6 +1044,10 @@ async def call_providers(
         AppError: LLM_UNAVAILABLE when no provider is configured or none answered.
     """
     if not runtime.providers:
+        logger.error(
+            "llm_no_providers_configured",
+            extra={"step": request.step, "provider_order": list(runtime.settings.llm_provider_order)},
+        )
         raise AppError(ErrorCode.LLM_UNAVAILABLE, NO_PROVIDER_MESSAGE, {"reason": "no_provider_configured"})
     failures: list[ProviderFailure] = []
     for state in ordered_providers(runtime.providers, request.tier):
@@ -989,7 +1061,9 @@ async def call_providers(
             failures.append(ProviderFailure(provider=name, model=model, status=reason))
             continue
         try:
-            outcome, attempts = await call_provider(runtime, state, request, budget, prompt_tokens, max_tokens)
+            outcome, attempts = await call_with_schema_fallback(
+                runtime, state, request, budget, prompt_tokens, max_tokens
+            )
         finally:
             state.breaker.probing = False
         if outcome.status == CallStatus.OK and outcome.result is not None:

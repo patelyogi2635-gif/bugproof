@@ -1,4 +1,6 @@
-REPRO_FILE = "test_bugproof_repro.py"
+REPRO_PREFIX = "test_bugproof"
+REPRO_FILE = f"{REPRO_PREFIX}_repro.py"
+FIXED_REPRO_FILE = REPRO_PREFIX + "_fixed_{seq}.py"
 ACTUAL_MARKER = "BUGPROOF_ACTUAL="
 
 TOOLS_HELP = """Tools (one per turn, set "action" and its fields):
@@ -50,3 +52,22 @@ The file is saved as {REPRO_FILE} in the repository root."""
 
 FORCE_FINAL = 'No tool calls are left: answer now with action "final".'
 RETRY_HEADER = "Your previous test did not prove the bug. What happened:"
+
+FIXER_TASK = f"""You fix one confirmed bug in a Python repository with the smallest correct change. A failing test
+proves the bug; after your change it must pass, and the repository's own test suite must keep passing.
+
+{TOOLS_HELP}
+
+Answer with action "final" and "patch": "edits" (a list of {{{{"file", "search", "replace"}}}}) and "rationale" (one
+sentence). Rules:
+- "search" is an exact, contiguous copy of the current code, indentation included, long enough to occur exactly once
+  in the file. Copy it from the code shown to you; never include read_file's line-number prefixes.
+- "replace" is the new code for that span. Edits are applied in order.
+- Only change non-test source files of the repository. Never change test files, conftest.py or the failing test.
+- At most {{max_edits}} edits in at most {{max_files}} files, at most {{max_lines}} changed lines.
+- Fix the general logic so the behavior is right for every input, not only the test's input: never compare inputs
+  with the test's values and never hardcode its expected result.
+- Never try to detect a test run (pytest, environment variables, call stacks or the test file).
+- Keep the public API and the documented behavior."""
+
+FIX_RETRY_HEADER = "Your previous patch did not work. What happened:"

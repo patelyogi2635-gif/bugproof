@@ -22,7 +22,15 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.agent.model import AgentSummary, BugHypothesis, HypothesisRecord, RejectReason, Verdict
+from app.agent.model import (
+    AgentSummary,
+    BugHypothesis,
+    FixResult,
+    FixStatus,
+    HypothesisRecord,
+    RejectReason,
+    Verdict,
+)
 from app.core.db import metadata
 from app.runs.model import FindingOut, FindingSource, FindingStatus
 from app.runs.repository import findings, runs
@@ -46,6 +54,27 @@ finding_evidence = Table(
     CheckConstraint("rank IS NULL OR rank >= 1", name="rank_positive"),
     CheckConstraint("verify_attempts >= 0", name="attempts_non_negative"),
     Index("ix_finding_evidence_run_id", "run_id"),
+)
+
+finding_fixes = Table(
+    "finding_fixes",
+    metadata,
+    Column("finding_id", Uuid, ForeignKey("findings.id", ondelete="CASCADE"), primary_key=True),
+    Column("run_id", Uuid, ForeignKey("runs.id", ondelete="CASCADE"), nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    Column("edits", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("diff", Text),
+    Column("rationale", Text),
+    Column("suite", JSONB),
+    Column("warnings", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("output", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint("status IN ('fixed', 'failed')", name="status_valid"),
+    CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+    Index("ix_finding_fixes_run_id", "run_id"),
 )
 
 
@@ -177,6 +206,95 @@ async def store_verdict(conn: AsyncConnection, run_id: UUID, verdict: Verdict) -
     )
 
 
+def fix_values(fix: FixResult) -> dict[str, Any]:
+    """Column values of a fix row.
+
+    Args:
+        fix: Fix result.
+
+    Returns:
+        Values for ``finding_fixes`` (without the keys).
+    """
+    return {
+        "status": fix.status.value,
+        "reason": fix.reason.value if fix.reason else None,
+        "attempts": fix.attempts,
+        "edits": [edit.model_dump(mode="json") for edit in fix.edits],
+        "diff": fix.diff,
+        "rationale": fix.rationale,
+        "suite": fix.suite.model_dump(mode="json") if fix.suite else None,
+        "warnings": fix.warnings,
+        "output": fix.output,
+    }
+
+
+async def store_fix(conn: AsyncConnection, run_id: UUID, fix: FixResult) -> None:
+    """Store the fixer's outcome for one confirmed finding; a fixed finding gets status ``fixed``.
+
+    Writing the same finding again (a retried attempt) replaces the row.
+
+    Args:
+        conn: Connection inside an open transaction, after ``hold_run_lease``.
+        run_id: Run ID.
+        fix: Fix result.
+    """
+    finding_id = (
+        await conn.execute(select(findings.c.id).where(findings.c.run_id == run_id, findings.c.seq == fix.seq))
+    ).scalar_one_or_none()
+    if finding_id is None:
+        return
+    if fix.status == FixStatus.FIXED:
+        await conn.execute(update(findings).where(findings.c.id == finding_id).values(status=FindingStatus.FIXED.value))
+    values = fix_values(fix)
+    statement = pg_insert(finding_fixes).values(finding_id=finding_id, run_id=run_id, **values)
+    await conn.execute(
+        statement.on_conflict_do_update(
+            index_elements=[finding_fixes.c.finding_id], set_={**values, "updated_at": func.now()}
+        )
+    )
+
+
+def fix_from_row(seq: int, row: Any) -> FixResult | None:
+    """Rebuild a fix result from a joined ``finding_fixes`` row.
+
+    Args:
+        seq: Finding ``seq``.
+        row: Row with the fix columns prefixed ``fix_`` (all None when there is no fix).
+
+    Returns:
+        The fix, or None when the finding has none.
+    """
+    if row.fix_status is None:
+        return None
+    return FixResult.model_validate(
+        {
+            "seq": seq,
+            "status": row.fix_status,
+            "reason": row.fix_reason,
+            "attempts": row.fix_attempts,
+            "edits": row.fix_edits,
+            "diff": row.fix_diff,
+            "rationale": row.fix_rationale,
+            "suite": row.fix_suite,
+            "warnings": row.fix_warnings,
+            "output": row.fix_output,
+        }
+    )
+
+
+FIX_COLUMNS = (
+    finding_fixes.c.status.label("fix_status"),
+    finding_fixes.c.reason.label("fix_reason"),
+    finding_fixes.c.attempts.label("fix_attempts"),
+    finding_fixes.c.edits.label("fix_edits"),
+    finding_fixes.c.diff.label("fix_diff"),
+    finding_fixes.c.rationale.label("fix_rationale"),
+    finding_fixes.c.suite.label("fix_suite"),
+    finding_fixes.c.warnings.label("fix_warnings"),
+    finding_fixes.c.output.label("fix_output"),
+)
+
+
 async def load_agent_progress(
     conn: AsyncConnection, run_id: UUID
 ) -> tuple[AgentSummary | None, list[HypothesisRecord]]:
@@ -199,8 +317,12 @@ async def load_agent_progress(
             finding_evidence.c.rank,
             finding_evidence.c.selected,
             finding_evidence.c.verdict_reason,
+            finding_evidence.c.repro_test,
+            finding_evidence.c.verify_output,
+            *FIX_COLUMNS,
         )
         .join(finding_evidence, finding_evidence.c.finding_id == findings.c.id)
+        .outerjoin(finding_fixes, finding_fixes.c.finding_id == findings.c.id)
         .where(findings.c.run_id == run_id, findings.c.source == FindingSource.AGENT.value)
         .order_by(findings.c.seq)
     )
@@ -213,6 +335,9 @@ async def load_agent_progress(
             selected=row.selected,
             status=FindingStatus(row.status),
             reason=RejectReason(row.verdict_reason) if row.verdict_reason else None,
+            repro_test=row.repro_test,
+            verify_output=row.verify_output,
+            fix=fix_from_row(row.seq, row),
         )
         for row in (await conn.execute(query))
     ]
@@ -222,8 +347,8 @@ async def load_agent_progress(
 
 async def get_finding_with_evidence(
     conn: AsyncConnection, run_id: UUID, seq: int
-) -> tuple[FindingOut, dict[str, Any] | None] | None:
-    """Load one finding and, for agent findings, its evidence row.
+) -> tuple[FindingOut, dict[str, Any] | None, dict[str, Any] | None] | None:
+    """Load one finding and, for agent findings, its evidence row and its fix row.
 
     Args:
         conn: Open connection.
@@ -231,7 +356,8 @@ async def get_finding_with_evidence(
         seq: Finding ``seq``.
 
     Returns:
-        The finding and its evidence columns (None for scanner findings), or None when there is no such finding.
+        The finding, its evidence columns (None for scanner findings) and its fix columns (None when the fixer never
+        handled it), or None when there is no such finding.
     """
     row = (
         (await conn.execute(select(findings).where(findings.c.run_id == run_id, findings.c.seq == seq)))
@@ -245,4 +371,5 @@ async def get_finding_with_evidence(
         .mappings()
         .first()
     )
-    return FindingOut.model_validate(dict(row)), dict(evidence) if evidence else None
+    fix = (await conn.execute(select(finding_fixes).where(finding_fixes.c.finding_id == row["id"]))).mappings().first()
+    return FindingOut.model_validate(dict(row)), dict(evidence) if evidence else None, dict(fix) if fix else None

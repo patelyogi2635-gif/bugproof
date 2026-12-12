@@ -23,8 +23,9 @@ LLM_MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
 
 
 def agent_hard_limit_s(settings: "Settings") -> float:
-    """Longest the agent phase may run: its soft deadline plus one LLM call and one test run that started just
-    before it, plus a few docker control calls.
+    """Longest the agent phase may run: the verify soft deadline plus one LLM call and one repro run that started
+    just before it, then (when fixing is on) the fix soft deadline plus one LLM call and one full suite run, each
+    with a few docker control calls.
 
     Args:
         settings: Application settings.
@@ -32,10 +33,19 @@ def agent_hard_limit_s(settings: "Settings") -> float:
     Returns:
         Seconds.
     """
-    return (
+    verify = (
         settings.agent_verify_timeout_s
         + settings.llm_call_timeout_s
         + settings.session_exec_timeout_s
+        + AGENT_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
+    )
+    if not settings.agent_fix_enabled:
+        return verify
+    return (
+        verify
+        + settings.agent_fix_timeout_s
+        + settings.llm_call_timeout_s
+        + settings.sandbox_test_timeout_s
         + AGENT_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
     )
 
@@ -83,7 +93,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.7.0"
+    app_version: str = "0.8.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -159,7 +169,7 @@ class Settings(BaseSettings):
     worker_retry_max_delay_s: float = Field(default=300.0, ge=0)
     worker_shutdown_grace_s: float = Field(default=30.0, ge=0)
     worker_db_error_backoff_s: float = Field(default=5.0, gt=0)
-    run_job_timeout_s: float = Field(default=2100.0, gt=0)
+    run_job_timeout_s: float = Field(default=3300.0, gt=0)
     workspace_ttl_s: int = Field(default=3600, ge=0)
     workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
     max_queued_runs: int = Field(default=100, ge=1)
@@ -199,7 +209,7 @@ class Settings(BaseSettings):
     sandbox_max_config_bytes: int = Field(default=256 * 1024, ge=1024)
     sandbox_python_versions: tuple[str, ...] = ("3.12", "3.13")
     sandbox_default_python: str = "3.13"
-    sandbox_container_max_age_s: int = Field(default=3600, ge=60)
+    sandbox_container_max_age_s: int = Field(default=4200, ge=60)
     sandbox_sweep_interval_s: float = Field(default=60.0, gt=0)
     baseline_max_stored_tests: int = Field(default=2000, ge=1)
     session_exec_timeout_s: float = Field(default=60.0, gt=0)
@@ -274,6 +284,18 @@ class Settings(BaseSettings):
     agent_repro_max_chars: int = Field(default=6000, ge=500)
     agent_max_test_functions: int = Field(default=3, ge=1, le=10)
     agent_output_max_chars: int = Field(default=6000, ge=500)
+    agent_fix_enabled: bool = True
+    agent_fix_attempts: int = Field(default=3, ge=1, le=5)
+    agent_fix_max_tool_calls: int = Field(default=2, ge=0, le=10)
+    agent_fix_timeout_s: float = Field(default=600.0, gt=0)
+    agent_fix_max_edits: int = Field(default=5, ge=1, le=20)
+    agent_fix_max_files: int = Field(default=2, ge=1, le=10)
+    agent_fix_max_edit_chars: int = Field(default=4000, ge=100)
+    agent_fix_max_diff_lines: int = Field(default=80, ge=2)
+    agent_fix_max_listed_tests: int = Field(default=20, ge=1, le=200)
+    report_max_suggestions: int = Field(default=50, ge=0)
+    report_output_max_chars: int = Field(default=2000, ge=200)
+    report_markdown_max_chars: int = Field(default=60_000, ge=5000, le=65_000)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
@@ -300,7 +322,9 @@ class Settings(BaseSettings):
                 f"+ {SCAN_TOOL_COUNT} x scan_tool_timeout_s "
                 f"+ {SANDBOX_CONTROL_ALLOWANCE + SCAN_CONTROL_ALLOWANCE} x sandbox_control_timeout_s "
                 "+ the agent phase limit (agent_verify_timeout_s + llm_call_timeout_s + session_exec_timeout_s "
-                f"+ {AGENT_CONTROL_ALLOWANCE} x sandbox_control_timeout_s, when agent_enabled) "
+                f"+ {AGENT_CONTROL_ALLOWANCE} x sandbox_control_timeout_s, when agent_enabled; plus "
+                "agent_fix_timeout_s + llm_call_timeout_s + sandbox_test_timeout_s "
+                f"+ {AGENT_CONTROL_ALLOWANCE} x sandbox_control_timeout_s, when agent_fix_enabled) "
                 "must be smaller than run_job_timeout_s"
             )
         if heartbeat_interval_s(self.worker_lease_s) + self.worker_lease_safety_margin_s >= self.worker_lease_s:

@@ -117,6 +117,32 @@ def test_agent_time_is_part_of_the_job_budget() -> None:
     assert agent_hard_limit_s(enabled) < enabled.sandbox_container_max_age_s
 
 
+def test_fix_time_is_part_of_the_agent_limit() -> None:
+    fixing = Settings(_env_file=None)
+    verifying = Settings(_env_file=None, agent_fix_enabled=False)
+
+    assert agent_hard_limit_s(verifying) == 720 + 90 + 60 + 4 * 30
+    assert agent_hard_limit_s(fixing) - agent_hard_limit_s(verifying) == 600 + 90 + 240 + 4 * 30
+    assert pipeline_budget_s(fixing) == 3000 < fixing.run_job_timeout_s == 3300 < fixing.sandbox_container_max_age_s
+
+
+def test_a_long_fix_phase_must_fit_the_job_timeout() -> None:
+    with pytest.raises(ValidationError, match="agent_fix_timeout_s"):
+        Settings(_env_file=None, agent_fix_timeout_s=1000.0)
+    assert Settings(_env_file=None, agent_fix_timeout_s=1000.0, agent_fix_enabled=False).agent_fix_timeout_s == 1000.0
+
+
+def test_default_fix_limits() -> None:
+    settings = Settings(_env_file=None)
+
+    assert (settings.agent_fix_attempts, settings.agent_fix_max_edits, settings.agent_fix_max_files) == (3, 5, 2)
+    assert (settings.agent_fix_timeout_s, settings.agent_fix_max_diff_lines, settings.app_version) == (
+        600.0,
+        80,
+        "0.8.0",
+    )
+
+
 def test_default_agent_limits() -> None:
     settings = Settings(_env_file=None)
 

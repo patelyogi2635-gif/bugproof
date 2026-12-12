@@ -8,6 +8,16 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from app.agent.fixes import (
+    compare_suite,
+    parse_or_empty,
+    prepare_patch,
+    read_source,
+    rebuild_applied,
+    regression_text,
+    repro_passes,
+    root_name,
+)
 from app.agent.model import (
     ActualKind,
     AgentContext,
@@ -21,6 +31,10 @@ from app.agent.model import (
     Evidence,
     EvidenceKind,
     FailureKind,
+    FixerTurn,
+    FixReason,
+    FixResult,
+    FixStatus,
     HunterTurn,
     HypothesisRecord,
     RejectReason,
@@ -33,6 +47,9 @@ from app.agent.model import (
 )
 from app.agent.prompts import (
     ACTUAL_MARKER,
+    FIX_RETRY_HEADER,
+    FIXED_REPRO_FILE,
+    FIXER_TASK,
     FORCE_FINAL,
     HUNTER_TASK,
     REPRO_FILE,
@@ -60,7 +77,12 @@ from app.scanners.model import Severity
 
 logger = logging.getLogger(__name__)
 
-MAX_GRAPH_STEPS = 10
+MAX_GRAPH_STEPS = 12
+FIX_OUTPUT_CHARS = 1500
+FIX_FEEDBACK_CHARS = 2500
+UNRANKED = 1_000_000
+BUDGET_STOPS = frozenset({StopReason.TOKEN_BUDGET, StopReason.LLM_CALL_LIMIT, StopReason.SANDBOX_UNUSABLE})
+PROVEN = frozenset({FindingStatus.CONFIRMED, FindingStatus.FIXED})
 FINGERPRINT_CHARS = 32
 ASSISTANT_ECHO_CHARS = 2000
 CITED_TEXT_CHARS = 300
@@ -84,7 +106,10 @@ TRANSITIONS: tuple[tuple[AgentNode, Condition, AgentNode], ...] = (
     (AgentNode.HUNT, Condition.ALWAYS, AgentNode.TRIAGE),
     (AgentNode.TRIAGE, Condition.STOPPED, AgentNode.REPORT),
     (AgentNode.TRIAGE, Condition.ALWAYS, AgentNode.VERIFY),
-    (AgentNode.VERIFY, Condition.ALWAYS, AgentNode.REPORT),
+    (AgentNode.VERIFY, Condition.NOTHING_TO_FIX, AgentNode.REPORT),
+    (AgentNode.VERIFY, Condition.OUT_OF_BUDGET, AgentNode.REPORT),
+    (AgentNode.VERIFY, Condition.ALWAYS, AgentNode.FIX),
+    (AgentNode.FIX, Condition.ALWAYS, AgentNode.REPORT),
     (AgentNode.REPORT, Condition.ALWAYS, AgentNode.END),
 )
 
@@ -103,7 +128,28 @@ def condition_holds(condition: Condition, state: AgentState) -> bool:
         return state.stop_reason is not None
     if condition == Condition.NO_HYPOTHESES:
         return not state.hypotheses
+    if condition == Condition.NOTHING_TO_FIX:
+        return not state.fix_enabled or not any(needs_fix(record) for record in state.hypotheses)
+    if condition == Condition.OUT_OF_BUDGET:
+        return state.stop_reason in BUDGET_STOPS
     return True
+
+
+def needs_fix(record: HypothesisRecord) -> bool:
+    """Tell whether a hypothesis is a confirmed bug the fixer has not handled yet.
+
+    Args:
+        record: Hypothesis record.
+
+    Returns:
+        True for a stored, confirmed finding with its repro test and no fix outcome.
+    """
+    return (
+        record.status == FindingStatus.CONFIRMED
+        and record.fix is None
+        and record.repro_test is not None
+        and record.seq is not None
+    )
 
 
 def next_node(state: AgentState) -> AgentNode:
@@ -324,20 +370,6 @@ def imported_modules(tree: ast.Module) -> set[str]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             found.add(node.module)
     return found
-
-
-def root_name(node: ast.AST) -> str | None:
-    """Find the name an attribute chain starts from, for example ``pytest`` in ``pytest.mark.skip``.
-
-    Args:
-        node: Expression.
-
-    Returns:
-        The root name, or None when it does not start from a name.
-    """
-    while isinstance(node, ast.Attribute):
-        node = node.value
-    return node.id if isinstance(node, ast.Name) else None
 
 
 def forbidden_constructs(tree: ast.Module) -> list[str]:
@@ -734,7 +766,7 @@ async def ask[T: BaseModel](
     return answer, None
 
 
-async def tool_loop[T: HunterTurn | VerifierTurn](
+async def tool_loop[T: HunterTurn | VerifierTurn | FixerTurn](
     ctx: AgentContext,
     state: AgentState,
     step: str,
@@ -1010,6 +1042,8 @@ async def verify_record(
             return
         record.status = verdict.status
         record.reason = verdict.reason
+        record.repro_test = verdict.repro_test
+        record.verify_output = verdict.verify_output
         await ctx.store.save_verdict(verdict)
         logger.info(
             "agent_verdict",
@@ -1063,23 +1097,320 @@ def summarize(ctx: AgentContext, state: AgentState, phase: AgentPhase) -> AgentS
     Returns:
         The summary.
     """
-    statuses = [record.status for record in state.hypotheses if record.selected]
+    selected = [record for record in state.hypotheses if record.selected]
+    statuses = [record.status for record in selected]
+    fixes = [record.fix for record in selected if record.fix is not None]
     return AgentSummary(
         phase=phase,
         stop_reason=state.stop_reason,
         hypotheses=len(state.hypotheses),
         dropped=state.dropped,
         selected=len(statuses),
-        confirmed=statuses.count(FindingStatus.CONFIRMED),
+        confirmed=sum(status in PROVEN for status in statuses),
         rejected=statuses.count(FindingStatus.REJECTED),
         unverified=statuses.count(FindingStatus.UNVERIFIED),
+        fixed=statuses.count(FindingStatus.FIXED),
+        fix_failed=sum(fix.status == FixStatus.FAILED for fix in fixes),
+        fix_flagged=sum(fix.status == FixStatus.FIXED and bool(fix.warnings) for fix in fixes),
+        fix_stop_reason=state.fix_stop_reason,
         llm_calls=state.llm_calls,
         tokens_used=ctx.budget.used,
     )
 
 
+def function_span(text: str, qualified: str) -> tuple[int, int] | None:
+    """Find the lines of a function or method in the current text of a file, by its qualified name.
+
+    Args:
+        text: File text (earlier fixes may have moved its lines).
+        qualified: Name like ``chunk`` or ``Signer.sign``.
+
+    Returns:
+        First line (decorators included) and last line, or None when the name is not found.
+    """
+    body: list[ast.stmt] = parse_or_empty(text).body
+    found: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None = None
+    for part in qualified.split("."):
+        found = next(
+            (
+                node
+                for node in body
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and node.name == part
+            ),
+            None,
+        )
+        if found is None:
+            return None
+        body = found.body
+    if found is None or found.end_lineno is None:
+        return None
+    return min([found.lineno, *(item.lineno for item in found.decorator_list)]), found.end_lineno
+
+
+def current_excerpt(text: str, hypothesis: BugHypothesis, max_lines: int) -> str:
+    """Show the code to fix as plain text (no line numbers, so it can be copied into a search text).
+
+    Args:
+        text: Current file text.
+        hypothesis: The confirmed hypothesis.
+        max_lines: Most lines shown.
+
+    Returns:
+        A header with the line range, then the lines.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    span = function_span(text, hypothesis.function)
+    start, end = span or (max(1, hypothesis.line - CONTEXT_LINES_BEFORE), hypothesis.line + CONTEXT_LINES_BEFORE)
+    if end - start + 1 > max_lines:
+        start = max(start, min(hypothesis.line - max_lines // 2, end - max_lines + 1))
+    end = min(end, start + max_lines - 1, len(lines))
+    return f"{hypothesis.file} lines {start}-{end} (current code):\n" + "\n".join(lines[start - 1 : end])
+
+
+def fixer_context(ctx: AgentContext, record: HypothesisRecord, applied: dict[str, str], feedback: str | None) -> str:
+    """Build the fixer's opening message (blocking: reads the file to fix).
+
+    Args:
+        ctx: Agent context.
+        record: Confirmed hypothesis with its repro test.
+        applied: Files changed by earlier accepted fixes.
+        feedback: What went wrong with the previous patch, if any.
+
+    Returns:
+        Message text; every part that came from the repository or an earlier model answer is marked untrusted.
+    """
+    hypothesis = record.hypothesis
+    text = applied.get(hypothesis.file)
+    if text is None:
+        text = read_source(ctx.repo_dir, hypothesis.file, ctx.settings) or ""
+    excerpt = current_excerpt(text, hypothesis, ctx.settings.agent_context_max_lines)
+    parts = [
+        "Confirmed bug:\n" + wrap_untrusted(hypothesis.model_dump_json(indent=1), "hypothesis"),
+        "Code to fix:\n" + wrap_untrusted(excerpt, hypothesis.file),
+        f"Failing test ({REPRO_FILE}; it must pass after your patch and cannot be changed):\n"
+        + wrap_untrusted(record.repro_test or "", "repro_test"),
+        "How it fails now:\n" + wrap_untrusted(cap_text(record.verify_output or "", FIX_OUTPUT_CHARS), "repro_output"),
+    ]
+    if applied:
+        parts.append("Files already changed by earlier fixes (shown as changed): " + ", ".join(sorted(applied)))
+    if feedback:
+        parts.append(
+            f"{FIX_RETRY_HEADER}\n{wrap_untrusted(cap_text(feedback, FIX_FEEDBACK_CHARS), 'previous_attempt')}"
+        )
+    return "\n\n".join(parts)
+
+
+def fix_stopped(result: FixResult) -> tuple[FixResult, dict[str, str]] | None:
+    """Close a fix that the agent had to stop: nothing when no attempt ran, else a failure marked ``stopped``.
+
+    Args:
+        result: The fix so far.
+
+    Returns:
+        The outcome to store (with no changed files), or None.
+    """
+    if result.attempts == 0:
+        return None
+    return result.model_copy(update={"status": FixStatus.FAILED, "reason": FixReason.STOPPED}), {}
+
+
+async def run_fix_exec(ctx: AgentContext, files: dict[str, str], targets: list[str] | None) -> SessionExec:
+    """Run the repro tests (``targets``) or the full suite (None) in the session with the patched files.
+
+    Args:
+        ctx: Agent context.
+        files: Files to write first.
+        targets: Repro test files, or None for the full suite.
+
+    Returns:
+        The run.
+
+    Raises:
+        AppError: SANDBOX_UNAVAILABLE when the session can no longer be used (caught by the fix node).
+    """
+    if targets is None:
+        result = await ctx.run_suite(files)
+    else:
+        result = await ctx.run_repro(files, targets, ctx.settings.session_exec_timeout_s)
+    if result is None:
+        raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "Sandbox session unusable", {"reason": "session_unusable"})
+    return result
+
+
+async def fix_record(
+    ctx: AgentContext,
+    state: AgentState,
+    record: HypothesisRecord,
+    applied: dict[str, str],
+    fixed_repros: dict[str, str],
+) -> tuple[FixResult, dict[str, str]] | None:
+    """Try to fix one confirmed bug: patch, then its repro and the earlier fixed repros must pass, then the full
+    suite must not regress against the baseline. Each failed attempt is shown to the next one.
+
+    Args:
+        ctx: Agent context.
+        state: Graph state.
+        record: Confirmed hypothesis with its repro test.
+        applied: Files changed by earlier accepted fixes (read only here).
+        fixed_repros: Repro tests of earlier fixed bugs, by file name; they must keep passing.
+
+    Returns:
+        The outcome and, when fixed, the changed files; None when the agent stopped before any attempt.
+    """
+    settings = ctx.settings
+    seq = record.seq or 0
+    system = FIXER_TASK.format(
+        max_edits=settings.agent_fix_max_edits,
+        max_files=settings.agent_fix_max_files,
+        max_lines=settings.agent_fix_max_diff_lines,
+    )
+    result = FixResult(seq=seq, status=FixStatus.FAILED, reason=FixReason.INVALID_OUTPUT)
+    feedback: str | None = None
+    for attempt in range(1, settings.agent_fix_attempts + 1):
+        context = await asyncio.to_thread(fixer_context, ctx, record, applied, feedback)
+        turn, _ = await tool_loop(ctx, state, "fix", system, context, FixerTurn, settings.agent_fix_max_tool_calls)
+        if turn is None or turn.patch is None:
+            if state.stop_reason is not None:
+                return fix_stopped(result)
+            feedback = "Your answer was not a usable patch. Answer with action final and a patch."
+            result = result.model_copy(update={"attempts": attempt, "reason": FixReason.INVALID_OUTPUT})
+            continue
+        patch = turn.patch
+        result = result.model_copy(update={"attempts": attempt, "rationale": patch.rationale})
+        prepared = await asyncio.to_thread(
+            prepare_patch, ctx.repo_dir, ctx.repo_map, applied, patch, record.repro_test or "", settings
+        )
+        if prepared.problems:
+            feedback = "The patch was not applied: " + "; ".join(prepared.problems)
+            result = result.model_copy(update={"reason": FixReason.PATCH_INVALID, "output": feedback})
+            continue
+        changed = {**applied, **prepared.files}
+        if ctx.clock() >= ctx.deadline:
+            state.stop_reason = StopReason.DEADLINE
+            return fix_stopped(result)
+        repro = await run_fix_exec(
+            ctx, {**changed, REPRO_FILE: record.repro_test or "", **fixed_repros}, [REPRO_FILE, *fixed_repros]
+        )
+        if repro.tampered:
+            return result.model_copy(update={"reason": FixReason.ENV_TAMPERED, "output": None}), {}
+        if not repro_passes(repro):
+            feedback = (
+                "With your patch the repro tests still fail (test_bugproof_fixed_* are earlier fixed bugs and must "
+                "keep passing):\n" + failure_text(repro, settings)
+            )
+            result = result.model_copy(update={"reason": FixReason.REPRO_STILL_FAILS, "output": feedback})
+            continue
+        if ctx.clock() >= ctx.deadline:
+            state.stop_reason = StopReason.DEADLINE
+            return fix_stopped(result)
+        suite_run = await run_fix_exec(ctx, changed, None)
+        if suite_run.tampered:
+            return result.model_copy(update={"reason": FixReason.ENV_TAMPERED, "output": None}), {}
+        suite = compare_suite(ctx.baseline, suite_run, settings.agent_fix_max_listed_tests)
+        if not suite.ok:
+            feedback = regression_text(suite, suite_run)
+            reason = FixReason.REGRESSION if suite.reason is None else FixReason.SUITE_BROKEN
+            result = result.model_copy(
+                update={"reason": reason, "output": cap_text(feedback, settings.agent_output_max_chars), "suite": suite}
+            )
+            continue
+        fixed = result.model_copy(
+            update={
+                "status": FixStatus.FIXED,
+                "reason": None,
+                "edits": patch.edits,
+                "diff": prepared.diff,
+                "suite": suite,
+                "warnings": prepared.warnings,
+                "output": None,
+            }
+        )
+        return fixed, prepared.files
+    return result, {}
+
+
+def fix_order(record: HypothesisRecord) -> tuple[int, int]:
+    """Order in which confirmed bugs are fixed (and stored fixes are replayed): best rank first, then ``seq``.
+
+    Args:
+        record: Hypothesis record.
+
+    Returns:
+        Sort key.
+    """
+    return record.rank or UNRANKED, record.seq or 0
+
+
+async def fix_node(ctx: AgentContext, state: AgentState) -> AgentState:
+    """Node ``fix``: fix confirmed bugs one after another, each patch on top of the earlier accepted ones, under
+    its own soft deadline (``agent_fix_timeout_s``), so a slow verification does not leave no time to fix.
+
+    Accepted fixes from an earlier attempt are replayed first, so a retried attempt continues on the same files.
+
+    Args:
+        ctx: Agent context (its deadline is replaced by the fix deadline).
+        state: Graph state.
+
+    Returns:
+        The state with fix outcomes; ``fix_stop_reason`` says why fixing stopped early.
+
+    Raises:
+        AppError: LLM_UNAVAILABLE and other errors the job decides on.
+    """
+    verify_stop = state.stop_reason
+    state.stop_reason = None
+    ctx.deadline = ctx.clock() + ctx.settings.agent_fix_timeout_s
+    ordered = sorted(
+        (record for record in state.hypotheses if record.status in PROVEN and record.repro_test and record.seq),
+        key=fix_order,
+    )
+    done = [record for record in ordered if record.fix is not None and record.fix.status == FixStatus.FIXED]
+    applied = await asyncio.to_thread(
+        rebuild_applied, ctx.repo_dir, ctx.repo_map, [record.fix for record in done if record.fix], ctx.settings
+    )
+    fixed_repros = {FIXED_REPRO_FILE.format(seq=record.seq): record.repro_test or "" for record in done}
+    for record in ordered:
+        if not needs_fix(record):
+            continue
+        reason = stop_reason(ctx, state)
+        if reason is not None:
+            state.stop_reason = reason
+            break
+        try:
+            outcome = await fix_record(ctx, state, record, applied, fixed_repros)
+        except AppError as exc:
+            if exc.code != ErrorCode.SANDBOX_UNAVAILABLE or exc.details.get("reason") != "session_unusable":
+                raise
+            state.stop_reason = StopReason.SANDBOX_UNUSABLE
+            break
+        if outcome is None:
+            break
+        fix, files = outcome
+        record.fix = fix
+        if fix.status == FixStatus.FIXED:
+            record.status = FindingStatus.FIXED
+            applied.update(files)
+            fixed_repros[FIXED_REPRO_FILE.format(seq=record.seq)] = record.repro_test or ""
+        await ctx.store.save_fix(fix)
+        logger.info(
+            "agent_fix",
+            extra={
+                "seq": fix.seq,
+                "status": fix.status.value,
+                "reason": fix.reason,
+                "attempts": fix.attempts,
+                "warnings": len(fix.warnings),
+            },
+        )
+        if state.stop_reason is not None:
+            break
+    state.fix_stop_reason = state.stop_reason
+    state.stop_reason = verify_stop
+    return state
+
+
 async def report_node(ctx: AgentContext, state: AgentState) -> AgentState:
-    """Node ``report``: store the final summary (the full report comes in Phase 7b).
+    """Node ``report``: store the final summary; the report itself is built from the stored findings on request.
 
     Args:
         ctx: Agent context.
@@ -1096,6 +1427,7 @@ NODES: dict[AgentNode, Callable[[AgentContext, AgentState], Awaitable[AgentState
     AgentNode.HUNT: hunt_node,
     AgentNode.TRIAGE: triage_node,
     AgentNode.VERIFY: verify_node,
+    AgentNode.FIX: fix_node,
     AgentNode.REPORT: report_node,
 }
 
@@ -1110,7 +1442,8 @@ def node_event(state: AgentState, node: AgentNode) -> dict[str, Any]:
     Returns:
         Payload fields.
     """
-    payload: dict[str, Any] = {"stop_reason": state.stop_reason.value if state.stop_reason else None}
+    stopped = state.fix_stop_reason if node == AgentNode.FIX else state.stop_reason
+    payload: dict[str, Any] = {"stop_reason": stopped.value if stopped else None}
     if node == AgentNode.HUNT:
         payload |= {"hypotheses": len(state.hypotheses), "dropped": state.dropped}
     elif node == AgentNode.TRIAGE:
@@ -1118,9 +1451,16 @@ def node_event(state: AgentState, node: AgentNode) -> dict[str, Any]:
     elif node == AgentNode.VERIFY:
         statuses = [record.status for record in state.hypotheses if record.selected]
         payload |= {
-            "confirmed": statuses.count(FindingStatus.CONFIRMED),
+            "confirmed": sum(status in PROVEN for status in statuses),
             "rejected": statuses.count(FindingStatus.REJECTED),
             "unverified": statuses.count(FindingStatus.UNVERIFIED),
+        }
+    elif node == AgentNode.FIX:
+        fixes = [record.fix for record in state.hypotheses if record.fix is not None]
+        payload |= {
+            "fixed": sum(fix.status == FixStatus.FIXED for fix in fixes),
+            "fix_failed": sum(fix.status == FixStatus.FAILED for fix in fixes),
+            "flagged": sum(fix.status == FixStatus.FIXED and bool(fix.warnings) for fix in fixes),
         }
     return payload
 
@@ -1182,6 +1522,7 @@ async def run_agent_phase(ctx: AgentContext, state: AgentState) -> AgentState:
     Raises:
         AppError: LLM_UNAVAILABLE and other errors the job decides on.
     """
+    state.fix_enabled = ctx.settings.agent_fix_enabled
     scope = asyncio.timeout(agent_hard_limit_s(ctx.settings))
     try:
         async with scope:

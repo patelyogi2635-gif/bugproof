@@ -10,7 +10,8 @@
 | 4 | Static scan | code | ruff (bug-focused rules) and bandit in their own no-network container, normalized into unverified findings (`GET /runs/{id}/findings`); mypy, Semgrep CE, pip-audit, gitleaks later if needed |
 | 5 | Bug hunter + triage | agent | Reads the map, scan leads and baseline, calls read-only tools, proposes hypotheses with cited evidence and a predicted actual value; the small model ranks them when there are more than can be verified |
 | 6 | Verifier | agent | Writes a minimal pytest per hypothesis and runs it against the original code in the still-open baseline container (full reset and tamper check around each run); confirmed only when it fails twice showing the predicted actual value, otherwise rejected with a reason. Bounded parallel LLM work, serialized test runs |
-| 7 | Fixer | agent | Patches confirmed bugs, reruns the repro test and the full suite, max 3 tries, no regressions allowed |
+| 7 | Fixer | agent | Patches confirmed bugs one after another with search/replace edits that the host checks and applies (`difflib` diff); accepted only when the repro test (and earlier fixed repros) pass and the full suite has no new failures, with every baseline-passed test still passing; max 3 tries with the failure fed back; patches that detect the test run are refused, patches that may special-case the test input are flagged |
+| 7b | Report | code | Built on request from the stored findings: confirmed and fixed (evidence, failing test, failure, patch next to each bug), confirmed not fixed, rejected, unverified suggestions; JSON or escaped Markdown (`GET /runs/{id}/report`) |
 | 8 | Human approval | code | A run status in Postgres (Phase 8); publishing waits for approve or reject |
 | 9 | Publish | code | Branch `bugproof/<run-id>`, commit fixes + repro tests, push, open a draft PR with the report as the body |
 
@@ -23,22 +24,24 @@ flowchart LR
     hunt -->|always| triage[triage]
     triage -->|stopped| report
     triage -->|always| verify[verify]
-    verify -->|always| report[report]
-    verify -.->|7b: confirmed findings| fix[fix]
-    fix -.-> report
+    verify -->|nothing to fix| report[report]
+    verify -->|out of budget| report
+    verify -->|always| fix[fix]
+    fix -->|always| report
     report --> END((end))
 ```
 
-`TRANSITIONS` in `app/agent/controller.py` is the single source of these edges: rows `(node, condition, next)` are read top to bottom and the first condition that holds wins. "stopped" means a stop reason is set: token budget, LLM call limit, soft deadline or an unusable sandbox session. Each node is a named function (`hunt_node`, `triage_node`, `verify_node`, `report_node`; `fix_node` comes in Phase 7b), and `run_graph` emits `step_started` / `step_finished` around it. Checkpoints: `triage` stores every hypothesis as an unverified finding, `verify` stores each verdict, `report` stores the summary; a retried attempt starts at `hunt` (nothing stored), `verify` (hypotheses stored, decided ones skipped) or ends at once (summary done).
+`TRANSITIONS` in `app/agent/controller.py` is the single source of these edges: rows `(node, condition, next)` are read top to bottom and the first condition that holds wins. "stopped" means a stop reason is set: token budget, LLM call limit, soft deadline or an unusable sandbox session. "nothing to fix" means fixing is off or no confirmed finding is waiting for a fix; "out of budget" means a stop reason other than the verify deadline (the fix phase has its own deadline, so a slow verification still leaves time to fix). Each node is a named function (`hunt_node`, `triage_node`, `verify_node`, `fix_node`, `report_node`), and `run_graph` emits `step_started` / `step_finished` around it. Checkpoints: `triage` stores every hypothesis as an unverified finding, `verify` stores each verdict, `fix` stores each fix outcome, `report` stores the summary; a retried attempt starts at `hunt` (nothing stored), `verify` (hypotheses stored, decided ones skipped, then `fix` replays the accepted patches and fixes the rest) or ends at once (summary done).
 
 ## Components
 - API: FastAPI. Validates input, creates runs, streams progress with SSE, serves reports.
 - Worker: `python -m app.worker`, claims runs from a Postgres queue (`FOR UPDATE SKIP LOCKED`, leases, heartbeat, fencing, sweeper) and executes them; never runs repo code itself.
 - Sandbox (`app/sandbox`): one hardened Docker container per run attempt, driven through the docker CLI (decisions 65-77). Read-only root, all capabilities dropped, no-new-privileges, non-root, CPU / memory / pids / file / output limits, size-capped tmpfs only, no host mounts or host env (the repo goes in as a tar stream). Dependencies install through an allowlisting egress proxy (PyPI only) on an internal network; then the network is removed and leftover processes are killed before tests run. Hard timeouts; the container is always removed, and a label sweeper removes orphans.
 - Orchestration (`app/agent`): plain async node functions plus one transition table (decision 114), see the graph below. Checkpoints are fenced writes in Postgres; a retried attempt resumes from them.
-- Agent tools (whitelist, read-only, all scoped to the repo folder): read_file, search_code (literal), get_repo_map, get_findings, get_baseline, called as JSON actions (decision 115). No shell, git, network, docker or write tool. Test code written by the LLM runs only in the sandbox session.
+- Agent tools (whitelist, read-only, all scoped to the repo folder): read_file, search_code (literal), get_repo_map, get_findings, get_baseline, called as JSON actions (decision 115). No shell, git, network, docker or write tool. Test code and patches written by the LLM run only in the sandbox session; the host only parses them with `ast` and applies patch text with string operations (decision 129).
+- Report (`app/report`): built on request from Postgres for a `done` run, as JSON or Markdown that is safe to use as a pull request body (decision 136).
 - Static scan (`app/scanners`): ruff + bandit in a second hardened container per attempt with no network and only the repo's `.py` files; their JSON is treated as hostile input (decisions 93-100).
-- Storage: Postgres (runs, which are also the job queue; findings and their `finding_evidence`; events; repo map cache; test baselines; `llm_calls`; the agent summary on the run).
+- Storage: Postgres (runs, which are also the job queue; findings with their `finding_evidence` and `finding_fixes`; events; repo map cache; test baselines; `llm_calls`; the agent summary on the run).
 - Observability: structured logs with run_id; Langfuse for LLM traces and cost.
 
 ## Security design

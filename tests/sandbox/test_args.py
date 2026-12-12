@@ -1,3 +1,5 @@
+import tarfile
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -203,6 +205,22 @@ def test_session_pytest_argv_kills_inside_the_container(settings: Settings) -> N
     assert argv[:4] == ["timeout", "-s", "KILL", "90"]
     assert "--junitxml=/work/out/session.xml" in argv and "--timeout=60" in argv
     assert argv[-1] == "test_bugproof_repro.py"
+
+
+def test_suite_runs_keep_the_per_test_limit(settings: Settings) -> None:
+    argv = build_session_pytest_argv(settings, 240, [], per_test_timeout_s=60)
+
+    assert argv[:4] == ["timeout", "-s", "KILL", "270"]
+    assert "--timeout=60" in argv and argv[-1] == "-rN"
+
+
+def test_files_tar_uses_the_current_time_so_no_stale_bytecode_matches(tmp_path: Path) -> None:
+    before = int(time.time())
+    build_files_tar({"pkg/mod.py": "x = 1\n"}, tmp_path / "f.tar")
+
+    with tarfile.open(tmp_path / "f.tar") as archive:
+        [member] = archive.getmembers()
+    assert member.name == "pkg/mod.py" and member.mtime >= before
 
 
 def test_files_tar_refuses_unsafe_paths(tmp_path: Path) -> None:

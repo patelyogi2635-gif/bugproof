@@ -51,6 +51,7 @@ class ErrorCode(StrEnum):
     BASELINE_NOT_READY = "baseline_not_ready"
     SCAN_NOT_READY = "scan_not_ready"
     FINDING_NOT_FOUND = "finding_not_found"
+    REPORT_NOT_READY = "report_not_ready"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -85,6 +86,7 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.MAP_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.BASELINE_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.SCAN_NOT_READY: HTTPStatus.CONFLICT,
+    ErrorCode.REPORT_NOT_READY: HTTPStatus.CONFLICT,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

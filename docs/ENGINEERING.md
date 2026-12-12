@@ -133,7 +133,7 @@ async with transaction(engine, settings) as conn:
 | Evidence-first verification | cited file:line checked on the host, predicted actual value must appear in the failing test's output |
 | Bounded fan-out | `TaskGroup` + `Semaphore` over selected hypotheses; test runs serialized per session |
 | Model routing | small model for triage, main model for hunt and verify, fallback chain per tier |
-| Reflection loop | verifier retries once with the failure output; fixer retries with test output, max 3 (7b) |
+| Reflection loop | verifier retries once with the failure output; fixer retries with the patch problems, repro failure or suite regression, max 3 |
 | Human-in-the-loop | run status before publish (Phase 8) |
 | Durable runs | fenced Postgres checkpoints + lease-based retries resume the graph |
 | Guardrails | untrusted content tagging, secret guard, token / call / time budgets, sandbox reset + tamper check |
