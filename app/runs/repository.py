@@ -87,6 +87,7 @@ runs = Table(
     Column("map_schema_version", Integer),
     Column("map_config_hash", Text),
     Column("scan_summary", JSONB),
+    Column("agent_summary", JSONB),
     CheckConstraint(f"status IN ({sql_in_list([s.value for s in RunStatus])})", name="status_valid"),
     CheckConstraint("commit_sha ~ '^[0-9a-f]{40}$'", name="commit_sha_hex"),
     CheckConstraint("event_seq >= 0", name="event_seq_non_negative"),
@@ -399,6 +400,25 @@ def fenced(run_id: UUID, lease_token: UUID) -> tuple[Any, ...]:
     return (runs.c.id == run_id, runs.c.lease_token == lease_token, runs.c.status == RunStatus.RUNNING.value)
 
 
+async def hold_run_lease(conn: AsyncConnection, run_id: UUID, lease_token: UUID) -> None:
+    """Lock the run row for this transaction, only while our lease still holds it.
+
+    Every mid-run checkpoint starts with this, so a worker that lost its lease writes nothing, and concurrent
+    checkpoints of one run (parallel verdicts) take turns, which keeps ``seq`` allocation safe.
+
+    Args:
+        conn: Connection inside an open transaction.
+        run_id: Run ID.
+        lease_token: Token from the claim.
+
+    Raises:
+        AppError: LEASE_LOST when the lease moved on.
+    """
+    statement = update(runs).where(*fenced(run_id, lease_token)).values(updated_at=func.now()).returning(runs.c.id)
+    if (await conn.execute(statement)).scalar_one_or_none() is None:
+        raise AppError(ErrorCode.LEASE_LOST, "Run lease lost", {"run_id": str(run_id)})
+
+
 async def claim_next_run(conn: AsyncConnection, worker_id: str, lease_s: float) -> RunRecord | None:
     """Claim the oldest due queued run and lease it to this worker.
 
@@ -658,6 +678,8 @@ async def list_findings_page(
     severity: Severity | None = None,
     tool: ScanTool | None = None,
     rule_id: str | None = None,
+    source: FindingSource | None = None,
+    finding_status: FindingStatus | None = None,
 ) -> list[FindingOut]:
     """List a run's findings in ``seq`` order (most severe first for scanner findings), keyset-paginated.
 
@@ -669,6 +691,8 @@ async def list_findings_page(
         severity: Only this severity, when given.
         tool: Only this scanner, when given.
         rule_id: Only this rule, when given.
+        source: Only scanner or only agent findings, when given.
+        finding_status: Only this status, when given.
 
     Returns:
         Findings ordered by ``seq``.
@@ -685,5 +709,9 @@ async def list_findings_page(
         query = query.where(findings.c.tool == tool.value)
     if rule_id is not None:
         query = query.where(findings.c.rule_id == rule_id)
+    if source is not None:
+        query = query.where(findings.c.source == source.value)
+    if finding_status is not None:
+        query = query.where(findings.c.status == finding_status.value)
     rows = (await conn.execute(query)).mappings().all()
     return [FindingOut.model_validate(dict(row)) for row in rows]

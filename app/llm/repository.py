@@ -112,3 +112,21 @@ async def load_run_budget(engine: AsyncEngine, run_id: UUID, settings: Settings)
     async with transaction(engine, settings) as conn:
         used = await sum_charged_tokens(conn, run_id)
     return new_run_budget(settings, run_id=run_id, used=used)
+
+
+async def count_answered_calls(conn: AsyncConnection, run_id: UUID) -> int:
+    """Count a run's LLM calls that got an answer, so a retried attempt keeps counting toward the call cap.
+
+    Args:
+        conn: Open connection.
+        run_id: Run ID.
+
+    Returns:
+        Number of ``ok`` call records.
+    """
+    query = (
+        select(func.count())
+        .select_from(llm_calls)
+        .where(llm_calls.c.run_id == run_id, llm_calls.c.status == CallStatus.OK.value)
+    )
+    return (await conn.execute(query)).scalar_one()

@@ -14,6 +14,7 @@ SMALL_LIMITS = {
     "sandbox_pids_limit": 128,
     "sandbox_per_test_timeout_s": 3,
     "sandbox_test_timeout_s": 25,
+    "session_exec_timeout_s": 20,
     "sandbox_install_timeout_s": 180,
 }
 

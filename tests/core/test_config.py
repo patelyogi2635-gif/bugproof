@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import Settings
+from app.core.config import Settings, agent_hard_limit_s, pipeline_budget_s
 from tests.conftest import is_stray_env, stray_env_names
 
 
@@ -91,3 +91,66 @@ def test_settings_ignore_a_dotenv_in_the_working_directory(monkeypatch: pytest.M
 
     assert settings.run_dedupe_window_s == Settings.model_fields["run_dedupe_window_s"].default
     assert settings.log_level == "INFO"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"agent_max_verify": 9, "agent_max_hypotheses": 8}, "agent_max_verify"),
+        ({"agent_hunt_map_tokens": 3000, "llm_max_prompt_tokens": 6000}, "agent_hunt_map_tokens"),
+        ({"session_exec_timeout_s": 300.0, "sandbox_test_timeout_s": 300.0}, "session_exec_timeout_s"),
+        ({"llm_groq_small_model": "openai/gpt-oss-120b"}, "llm_groq_small_model must differ"),
+        ({"llm_groq_small_tpm": 1000}, "llm_groq_small_tpm"),
+    ],
+)
+def test_agent_and_routing_limits_are_checked(overrides: dict, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        Settings(_env_file=None, **overrides)
+
+
+def test_agent_time_is_part_of_the_job_budget() -> None:
+    enabled = Settings(_env_file=None)
+    disabled = Settings(_env_file=None, agent_enabled=False)
+
+    assert pipeline_budget_s(enabled) - pipeline_budget_s(disabled) == agent_hard_limit_s(enabled)
+    assert pipeline_budget_s(enabled) < enabled.run_job_timeout_s
+    assert agent_hard_limit_s(enabled) < enabled.sandbox_container_max_age_s
+
+
+def test_fix_time_is_part_of_the_agent_limit() -> None:
+    fixing = Settings(_env_file=None)
+    verifying = Settings(_env_file=None, agent_fix_enabled=False)
+
+    assert agent_hard_limit_s(verifying) == 720 + 90 + 60 + 4 * 30
+    assert agent_hard_limit_s(fixing) - agent_hard_limit_s(verifying) == 600 + 90 + 240 + 4 * 30
+    assert pipeline_budget_s(fixing) == 3000 < fixing.run_job_timeout_s == 3300 < fixing.sandbox_container_max_age_s
+
+
+def test_a_long_fix_phase_must_fit_the_job_timeout() -> None:
+    with pytest.raises(ValidationError, match="agent_fix_timeout_s"):
+        Settings(_env_file=None, agent_fix_timeout_s=1000.0)
+    assert Settings(_env_file=None, agent_fix_timeout_s=1000.0, agent_fix_enabled=False).agent_fix_timeout_s == 1000.0
+
+
+def test_default_fix_limits() -> None:
+    settings = Settings(_env_file=None)
+
+    assert (settings.agent_fix_attempts, settings.agent_fix_max_edits, settings.agent_fix_max_files) == (3, 5, 2)
+    assert (settings.agent_fix_timeout_s, settings.agent_fix_max_diff_lines, settings.app_version) == (
+        600.0,
+        80,
+        "0.8.0",
+    )
+
+
+def test_default_agent_limits() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.llm_groq_small_model == "openai/gpt-oss-20b"
+    assert (settings.agent_max_hypotheses, settings.agent_max_verify, settings.agent_max_llm_calls) == (8, 5, 40)
+
+
+def test_agent_limits_are_ignored_while_the_agent_is_off() -> None:
+    settings = Settings(_env_file=None, agent_enabled=False, agent_max_verify=9, agent_max_hypotheses=8)
+
+    assert settings.agent_max_verify == 9

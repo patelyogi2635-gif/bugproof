@@ -9,9 +9,12 @@ from app.core.config import Settings
 from app.core.db import build_engine
 from app.core.errors import AppError
 from app.core.logging import setup_logging
+from app.llm.controller import build_llm_runtime, close_llm_runtime
+from app.llm.repository import make_db_recorder
 from app.sandbox.controller import check_sandbox_ready
 from app.worker.controller import (
     build_worker_id,
+    make_agent,
     make_sandbox,
     make_scanner,
     run_pipeline,
@@ -62,7 +65,8 @@ def install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Event
 
 
 async def serve(settings: Settings) -> int:
-    """Check the sandbox, then run the worker until a shutdown signal, owning its engine for its whole life.
+    """Check the sandbox, then run the worker until a shutdown signal, owning its engine and LLM runtime for its
+    whole life.
 
     Args:
         settings: Worker settings.
@@ -88,6 +92,7 @@ async def serve(settings: Settings) -> int:
     install_signal_handlers(asyncio.get_running_loop(), stop)
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
     engine = build_engine(settings)
+    runtime = build_llm_runtime(settings, recorder=make_db_recorder(engine, settings))
     worker_id = build_worker_id()
     logger.info(
         "worker_started",
@@ -101,14 +106,17 @@ async def serve(settings: Settings) -> int:
             "workspace_root": str(settings.workspace_root),
             "sandbox_image": info.image_id,
             "sandbox_pythons": list(info.pythons),
+            "agent_enabled": settings.agent_enabled,
+            "llm_models": [f"{state.config.name.value}:{state.config.model}" for state in runtime.providers],
         },
     )
-    pipeline = partial(run_pipeline, sandbox=make_sandbox(info), scanner=make_scanner(info))
+    pipeline = partial(run_pipeline, sandbox=make_sandbox(info), scanner=make_scanner(info), agent=make_agent(runtime))
     try:
         await run_worker(
             engine, settings, stop, pipeline, worker_id=worker_id, container_sweeper=sweep_sandbox_containers
         )
     finally:
+        await close_llm_runtime(runtime)
         await engine.dispose()
         logger.info("worker_stopped", extra={"worker_id": worker_id, "db_engine_disposed": True})
     return EXIT_OK

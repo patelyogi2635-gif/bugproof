@@ -17,6 +17,11 @@ class ProviderName(StrEnum):
     OPENROUTER = "openrouter"
 
 
+class ModelTier(StrEnum):
+    MAIN = "main"
+    SMALL = "small"
+
+
 class Role(StrEnum):
     SYSTEM = "system"
     USER = "user"
@@ -40,6 +45,7 @@ class ProviderConfig(BaseModel):
     name: ProviderName
     base_url: str
     model: str
+    tier: ModelTier = ModelTier.MAIN
     api_key: SecretStr
     rpm: int
     tpm: int
@@ -55,6 +61,7 @@ class ChatMessage(BaseModel):
 
 class LLMRequest(BaseModel):
     step: str = Field(pattern=STEP_PATTERN)
+    tier: ModelTier = ModelTier.MAIN
     messages: list[ChatMessage] = Field(min_length=1)
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float = Field(default=0.0, ge=0, le=2)
@@ -123,6 +130,7 @@ class ProviderState(BaseModel):
     limiter: LimiterState
     breaker: BreakerState = Field(default_factory=BreakerState)
     paused_until: float = 0.0
+    json_schema_refused: set[str] = Field(default_factory=set)
 
 
 class RunBudget(BaseModel):
@@ -146,6 +154,7 @@ class AttemptOutcome(BaseModel):
 
 class ProviderFailure(BaseModel):
     provider: ProviderName
+    model: str | None = None
     status: str
     error_code: str | None = None
     attempts: int = 0

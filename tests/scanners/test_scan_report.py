@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import Settings, pipeline_budget_s
+from app.core.config import Settings, agent_hard_limit_s, pipeline_budget_s
 from app.core.errors import AppError, ErrorCode
 from app.core.process import CappedBytes, ProcessResult
 from app.sandbox.controller import build_repo_tar, container_name
@@ -247,5 +247,5 @@ def test_bad_scan_settings_are_rejected(tmp_path: Path, overrides: dict[str, obj
 
 
 def test_budget_includes_the_scan(settings: Settings) -> None:
-    assert pipeline_budget_s(settings) == 120 + 240 + 240 + 4 * 30 + 2 * 60 + 4 * 30
+    assert pipeline_budget_s(settings) == 120 + 240 + 240 + 4 * 30 + 2 * 60 + 4 * 30 + agent_hard_limit_s(settings)
     assert pipeline_budget_s(settings) < settings.run_job_timeout_s

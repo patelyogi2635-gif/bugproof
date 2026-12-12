@@ -1,5 +1,7 @@
+import asyncio
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +48,7 @@ class TestCaseResult(BaseModel):
     outcome: TestOutcome
     duration_ms: int = Field(default=0, ge=0)
     message: str | None = None
+    details: str | None = None
 
 
 class JunitReport(BaseModel):
@@ -129,3 +132,35 @@ class StoredBaseline(BaseModel):
     report: SandboxReport
     created_at: datetime
     updated_at: datetime
+
+
+class SandboxSession(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    name: str
+    report: SandboxReport
+    image_id: str
+    labels: dict[str, str] = Field(default_factory=dict)
+    plan: InstallPlan | None = None
+    tar_path: Path | None = None
+    work_dir: Path | None = None
+    installed_at: str | None = None
+    live: bool = False
+    tainted: bool = False
+    rebuilds: int = Field(default=0, ge=0)
+    execs: int = Field(default=0, ge=0)
+    unusable_reason: str | None = None
+    lock: asyncio.Lock = Field(default_factory=asyncio.Lock, exclude=True, repr=False)
+
+
+class SessionExec(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    exit_code: int | None = None
+    timed_out: bool = False
+    duration_s: float = Field(default=0.0, ge=0)
+    output: str = ""
+    output_truncated: bool = False
+    junit: JunitReport
+    tampered: bool = False
+    tamper_reason: str | None = None

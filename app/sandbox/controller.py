@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import math
@@ -9,7 +10,8 @@ import subprocess
 import tarfile
 import time
 import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,8 @@ from app.sandbox.model import (
     ReportState,
     SandboxInfo,
     SandboxReport,
+    SandboxSession,
+    SessionExec,
     TestCaseResult,
     TestOutcome,
 )
@@ -52,6 +56,30 @@ HOME_DIR = "/work/home"
 VENV_DIR = "/work/venv"
 VENV_PYTHON = "/work/venv/bin/python"
 JUNIT_PATH = "/work/out/junit.xml"
+SESSION_JUNIT_PATH = "/work/out/session.xml"
+SNAPSHOT_DIR = "/work/.snapshot"
+SNAPSHOT_TAR = "/work/.snapshot/repo.tar"
+UV_CACHE_DIR = "/work/.uv-cache"
+WORK_ENTRIES = (".snapshot", "home", "out", "repo", "venv")
+RESET_OK = "BUGPROOF_RESET_OK"
+INSTALLED_AT_PATTERN = re.compile(r"[0-9]{1,12}(\.[0-9]{1,9})?")
+SNAPSHOT_SCRIPT = (
+    f"set -e; mkdir -p {SNAPSHOT_DIR}; tar -c -f {SNAPSHOT_TAR} -C {REPO_DIR} .; rm -rf {UV_CACHE_DIR}; date +%s.%N"
+)
+RESET_SCRIPT = (
+    "for path in /work/* /work/.[!.]* /work/..?* /tmp/* /tmp/.[!.]* /tmp/..?* "
+    "/dev/shm/* /dev/shm/.[!.]* /dev/shm/..?*; do "
+    '[ -e "$path" ] || [ -L "$path" ] || continue; '
+    f'case "$path" in {VENV_DIR}|{SNAPSHOT_DIR}) continue;; esac; '
+    '[ -L "$path" ] || chmod -R u+rwX "$path" 2>/dev/null; '
+    'rm -rf -- "$path" || exit 3; done; '
+    f"mkdir {REPO_DIR} {OUT_DIR} {HOME_DIR} || exit 4; "
+    f"tar -x -f {SNAPSHOT_TAR} -C {REPO_DIR} --no-same-owner || exit 4; "
+    'entries=$(ls -A /work | LC_ALL=C sort | tr "\\n" " "); '
+    f'[ "$entries" = "{" ".join(sorted(WORK_ENTRIES))} " ] || exit 5; '
+    '[ -z "$(ls -A /tmp)" ] && [ -z "$(ls -A /dev/shm)" ] || exit 6; '
+    f"echo {RESET_OK}"
+)
 MEMORY_EVENTS_PATH = "/sys/fs/cgroup/memory.events"
 KEEPER_COMMAND = ["sleep", "infinity"]
 KILL_LEFTOVERS = ["sh", "-c", "kill -9 -1"]
@@ -74,6 +102,7 @@ PYTEST_INTERNAL_ERROR = 3
 PYTEST_USAGE_ERROR = 4
 PYTEST_NO_TESTS = 5
 SIGKILL_EXIT_CODES = frozenset({137, -9})
+LIVE_BASELINE_STATUSES = frozenset({BaselineStatus.PASSED, BaselineStatus.FAILED})
 JUNIT_ROOT_TAGS = frozenset({"testsuites", "testsuite"})
 MAX_NODEID_CHARS = 500
 STORAGE_RANK = {TestOutcome.FAILED: 0, TestOutcome.ERROR: 0, TestOutcome.SKIPPED: 1, TestOutcome.PASSED: 2}
@@ -607,15 +636,18 @@ def case_duration_ms(case: Element) -> int:
     return min(int(seconds * 1000), 2**31 - 1)
 
 
-def case_outcome(case: Element, settings: Settings) -> tuple[TestOutcome, str | None]:
-    """Read a test case's outcome and failure message.
+def case_outcome(
+    case: Element, settings: Settings, keep_details: bool = False
+) -> tuple[TestOutcome, str | None, str | None]:
+    """Read a test case's outcome, failure message and, when asked, the failure text (pytest's traceback).
 
     Args:
         case: ``testcase`` element.
-        settings: Application settings (``sandbox_max_message_chars``).
+        settings: Application settings (``sandbox_max_message_chars``, ``session_details_chars``).
+        keep_details: Keep the element text too; only session runs ask, the baseline never stores tracebacks.
 
     Returns:
-        The outcome and the cleaned message (None for passed tests).
+        The outcome, the cleaned message and the cleaned details (None for passed tests).
     """
     for tag, outcome in (
         ("failure", TestOutcome.FAILED),
@@ -624,12 +656,29 @@ def case_outcome(case: Element, settings: Settings) -> tuple[TestOutcome, str | 
     ):
         found = case.find(tag)
         if found is not None:
-            message = found.get("message") or found.text
-            return outcome, clean_message(message, settings.sandbox_max_message_chars)
-    return TestOutcome.PASSED, None
+            message = clean_message(found.get("message") or found.text, settings.sandbox_max_message_chars)
+            details = clean_details(found.text, settings.session_details_chars) if keep_details else None
+            return outcome, message, details
+    return TestOutcome.PASSED, None, None
 
 
-def parse_junit(data: bytes, settings: Settings) -> JunitReport:
+def clean_details(text: str | None, max_chars: int) -> str | None:
+    """Make a traceback safe to store: no control characters except newlines and tabs, the end kept when too long.
+
+    Args:
+        text: Raw failure text.
+        max_chars: Longest result.
+
+    Returns:
+        The cleaned text, or None when empty.
+    """
+    if not text:
+        return None
+    cleaned = CONTROL_CHARS.sub("", text).strip()
+    return cleaned[-max_chars:] or None
+
+
+def parse_junit(data: bytes, settings: Settings, keep_details: bool = False) -> JunitReport:
     """Parse a JUnit XML report written by code we do not trust.
 
     DTDs, entities and external references are refused (no billion laughs, no XXE). Every test case is counted,
@@ -638,6 +687,7 @@ def parse_junit(data: bytes, settings: Settings) -> JunitReport:
     Args:
         data: Raw report, already size-checked by the caller.
         settings: Application settings.
+        keep_details: Keep each failure's text (session runs only).
 
     Returns:
         The report with state OK.
@@ -654,12 +704,16 @@ def parse_junit(data: bytes, settings: Settings) -> JunitReport:
     tests: list[TestCaseResult] = []
     counts = dict.fromkeys(TestOutcome, 0)
     for case in root.iter("testcase"):
-        outcome, message = case_outcome(case, settings)
+        outcome, message, details = case_outcome(case, settings, keep_details)
         counts[outcome] += 1
         if len(tests) < settings.sandbox_max_testcases:
             tests.append(
                 TestCaseResult(
-                    nodeid=case_nodeid(case), outcome=outcome, duration_ms=case_duration_ms(case), message=message
+                    nodeid=case_nodeid(case),
+                    outcome=outcome,
+                    duration_ms=case_duration_ms(case),
+                    message=message,
+                    details=details,
                 )
             )
     return JunitReport(
@@ -673,12 +727,13 @@ def parse_junit(data: bytes, settings: Settings) -> JunitReport:
     )
 
 
-def read_junit(result: ProcessResult | None, settings: Settings) -> JunitReport:
+def read_junit(result: ProcessResult | None, settings: Settings, keep_details: bool = False) -> JunitReport:
     """Turn the output of reading the report file into a JunitReport.
 
     Args:
         result: Output of ``head -c`` on the report inside the container, or None when it could not run.
         settings: Application settings (``sandbox_max_junit_bytes``).
+        keep_details: Keep each failure's text (session runs only).
 
     Returns:
         A report whose state says whether it was missing, too large, invalid or OK.
@@ -688,7 +743,7 @@ def read_junit(result: ProcessResult | None, settings: Settings) -> JunitReport:
     if result.stdout.total_bytes > settings.sandbox_max_junit_bytes:
         return JunitReport(state=ReportState.TOO_LARGE)
     try:
-        return parse_junit(result.stdout.head, settings)
+        return parse_junit(result.stdout.head, settings, keep_details)
     except ValueError:
         return JunitReport(state=ReportState.INVALID)
 
@@ -1209,20 +1264,22 @@ async def run_tests(name: str, settings: Settings) -> ProcessResult:
     return await docker(args, settings, timeout_s=settings.sandbox_test_timeout_s, on_timeout=hook)
 
 
-async def fetch_junit(name: str, settings: Settings) -> JunitReport:
+async def fetch_junit(name: str, settings: Settings, path: str = JUNIT_PATH, keep_details: bool = False) -> JunitReport:
     """Read the JUnit report out of the container, never more than the cap (``head -c``, not ``cat``).
 
     Args:
         name: Container name.
         settings: Application settings (``sandbox_max_junit_bytes``).
+        path: Report path inside the container.
+        keep_details: Keep each failure's text (session runs only).
 
     Returns:
         The parsed report, or one whose state says what went wrong.
     """
     limit = settings.sandbox_max_junit_bytes + 1
-    args = build_exec_args(name, ["head", "-c", str(limit), JUNIT_PATH], settings)
+    args = build_exec_args(name, ["head", "-c", str(limit), path], settings)
     result = await docker(args, settings, head_bytes=limit, tail_bytes=0)
-    return read_junit(result, settings)
+    return read_junit(result, settings, keep_details)
 
 
 def trim_for_storage(report: SandboxReport, max_tests: int) -> SandboxReport:
@@ -1316,31 +1373,161 @@ def finished_report(
     )
 
 
-async def run_in_container(name: str, plan: InstallPlan, base: dict[str, Any], settings: Settings) -> SandboxReport:
-    """Install, isolate, run the tests and collect the results in a started container.
+async def snapshot_repo(name: str, settings: Settings) -> str:
+    """Keep a copy of the installed repository inside the container and note when the environment was ready.
+
+    Runs after the network is cut and before any test code. The copy keeps build artifacts the install left in the
+    checkout (egg-info, in-place extensions), so every later reset starts from exactly the state the baseline saw.
+    The uv cache is dropped: nothing installs after this point.
+
+    Args:
+        name: Container name.
+        settings: Application settings.
+
+    Returns:
+        The container clock at that moment, as ``seconds.nanoseconds`` text, for the tamper check.
+
+    Raises:
+        AppError: SANDBOX_FAILED when the copy fails or the clock reading is not a number.
+    """
+    output = await docker_control(build_exec_args(name, ["sh", "-c", SNAPSHOT_SCRIPT], settings), settings, "snapshot")
+    marker = output.splitlines()[-1].strip() if output else ""
+    if INSTALLED_AT_PATTERN.fullmatch(marker) is None:
+        raise AppError(ErrorCode.SANDBOX_FAILED, "Sandbox step failed: snapshot", {"reason": "snapshot"})
+    return marker
+
+
+async def run_in_container(
+    name: str, plan: InstallPlan, base: dict[str, Any], settings: Settings, snapshot: bool = False
+) -> tuple[SandboxReport, str | None]:
+    """Install, isolate, optionally snapshot, run the tests and collect the results in a started container.
 
     Args:
         name: Container name.
         plan: Install plan.
         base: Fields shared by every report of this run.
         settings: Application settings.
+        snapshot: Keep a copy of the installed repository for a session (``snapshot_repo``).
 
     Returns:
-        The report.
+        The report, and the snapshot time when a snapshot was taken.
     """
     install = await install_dependencies(name, plan, settings)
     if install is not None:
         logger.info("sandbox_install_finished", extra={"exit_code": install.exit_code, "timed_out": install.timed_out})
         if install.timed_out or install.exit_code != 0:
-            return install_report(base, install)
+            return install_report(base, install), None
     await isolate(name, plan, settings)
+    installed_at = await snapshot_repo(name, settings) if snapshot else None
     oom_before = await read_oom_kills(name, settings)
     tests = await run_tests(name, settings)
     if tests.timed_out:
-        return finished_report(base, install, tests, JunitReport(state=ReportState.MISSING), False)
+        return finished_report(base, install, tests, JunitReport(state=ReportState.MISSING), False), None
     oom_killed = tests.exit_code in SIGKILL_EXIT_CODES and await read_oom_kills(name, settings) > oom_before
     junit = await fetch_junit(name, settings)
-    return finished_report(base, install, tests, junit, oom_killed)
+    return finished_report(base, install, tests, junit, oom_killed), installed_at
+
+
+@asynccontextmanager
+async def open_sandbox_session(
+    repo_dir: Path,
+    work_dir: Path,
+    run_id: UUID,
+    attempt: str,
+    info: SandboxInfo,
+    settings: Settings,
+    keep: bool = True,
+) -> AsyncIterator[SandboxSession]:
+    """Take the baseline in a fresh hardened container and keep that container for later test runs.
+
+    The session is ``live`` only when the baseline reached a real pytest result (passed or failed), the container
+    was snapshotted before the tests and the repository's own tests did not change the venv or the snapshot. The
+    container is always removed on exit, also when the caller is cancelled or a step fails.
+
+    Args:
+        repo_dir: Checked-out repository (read on the host only to plan; never executed here).
+        work_dir: Host folder for tar files.
+        run_id: Run the container belongs to.
+        attempt: Attempt token (lowercase hex).
+        info: Result of ``check_sandbox_ready``.
+        settings: Application settings.
+        keep: Prepare the container for later runs; False for a plain baseline.
+
+    Yields:
+        The session; ``session.report`` is the baseline.
+
+    Raises:
+        AppError: SANDBOX_UNAVAILABLE when docker cannot be used; SANDBOX_FAILED when a sandbox step breaks.
+    """
+    name = container_name(run_id, attempt)
+    python = await asyncio.to_thread(choose_python, repo_dir, settings)
+    base: dict[str, Any] = {"image_id": info.image_id, "container": name, "python": python}
+    if python is None:
+        yield SandboxSession(
+            name=name, image_id=info.image_id, report=SandboxReport(**base, status=BaselineStatus.UNSUPPORTED_PYTHON)
+        )
+        return
+    plan = await asyncio.to_thread(plan_install, repo_dir, python, settings)
+    base["install_sources"] = plan.sources
+    tar_path = work_dir / "sandbox-input.tar"
+    try:
+        await asyncio.to_thread(build_repo_tar, repo_dir, tar_path, settings)
+    except AppError as exc:
+        if exc.code != ErrorCode.REPO_LIMIT_EXCEEDED:
+            raise
+        logger.info("sandbox_skipped", extra={"reason": exc.details.get("reason")})
+        report = SandboxReport(**base, status=BaselineStatus.REPO_TOO_LARGE, reason=exc.details.get("reason"))
+        yield SandboxSession(name=name, image_id=info.image_id, report=report)
+        return
+    labels = container_labels(run_id, attempt, int(time.time()))
+    logger.info("sandbox_started", extra={"container": name, "python": python, "network": plan.needs_network})
+    try:
+        await start_container(name, labels, info, plan, tar_path, settings)
+        report, installed_at = await run_in_container(name, plan, base, settings, snapshot=keep)
+        logger.info(
+            "sandbox_finished",
+            extra={
+                "status": report.status.value,
+                "total": report.total,
+                "failed": report.failed,
+                "errors": report.errors,
+            },
+        )
+        session = SandboxSession(
+            name=name,
+            report=report,
+            image_id=info.image_id,
+            labels=labels,
+            plan=plan,
+            tar_path=tar_path,
+            work_dir=work_dir,
+            installed_at=installed_at,
+        )
+        if keep:
+            await activate_session(session, settings)
+        yield session
+    finally:
+        removed = await remove_container(name, settings)
+        logger.info("sandbox_removed", extra={"container": name, "removed": removed})
+
+
+async def activate_session(session: SandboxSession, settings: Settings) -> None:
+    """Mark a fresh session usable, or record why it is not.
+
+    Args:
+        session: Session whose baseline just finished.
+        settings: Application settings.
+    """
+    if session.report.status not in LIVE_BASELINE_STATUSES or session.installed_at is None:
+        session.unusable_reason = f"baseline_{session.report.status.value}"
+        return
+    await docker(build_exec_args(session.name, KILL_LEFTOVERS, settings), settings)
+    changed = await environment_changed(session, settings)
+    if changed is not None:
+        logger.warning("sandbox_baseline_changed_env", extra={"container": session.name, "reason": changed})
+        session.unusable_reason = "baseline_changed_env"
+        return
+    session.live = True
 
 
 async def run_baseline(
@@ -1364,34 +1551,254 @@ async def run_baseline(
     Raises:
         AppError: SANDBOX_UNAVAILABLE when docker cannot be used; SANDBOX_FAILED when a sandbox step breaks.
     """
-    name = container_name(run_id, attempt)
-    python = await asyncio.to_thread(choose_python, repo_dir, settings)
-    base: dict[str, Any] = {"image_id": info.image_id, "container": name, "python": python}
-    if python is None:
-        return SandboxReport(**base, status=BaselineStatus.UNSUPPORTED_PYTHON)
-    plan = await asyncio.to_thread(plan_install, repo_dir, python, settings)
-    base["install_sources"] = plan.sources
-    tar_path = work_dir / "sandbox-input.tar"
-    try:
-        await asyncio.to_thread(build_repo_tar, repo_dir, tar_path, settings)
-    except AppError as exc:
-        if exc.code != ErrorCode.REPO_LIMIT_EXCEEDED:
-            raise
-        logger.info("sandbox_skipped", extra={"reason": exc.details.get("reason")})
-        return SandboxReport(**base, status=BaselineStatus.REPO_TOO_LARGE, reason=exc.details.get("reason"))
-    labels = container_labels(run_id, attempt, int(time.time()))
-    logger.info("sandbox_started", extra={"container": name, "python": python, "network": plan.needs_network})
-    try:
-        await start_container(name, labels, info, plan, tar_path, settings)
-        report = await run_in_container(name, plan, base, settings)
-    finally:
-        removed = await remove_container(name, settings)
-        logger.info("sandbox_removed", extra={"container": name, "removed": removed})
-    logger.info(
-        "sandbox_finished",
-        extra={"status": report.status.value, "total": report.total, "failed": report.failed, "errors": report.errors},
+    async with open_sandbox_session(repo_dir, work_dir, run_id, attempt, info, settings, keep=False) as session:
+        return session.report
+
+
+async def environment_changed(session: SandboxSession, settings: Settings) -> str | None:
+    """Tell whether anything changed the venv or the repository snapshot since they were made.
+
+    Uses the change time (ctime), which code inside the container cannot set back, so ``touch -d`` cannot hide a
+    change. A file that could not be checked counts as changed.
+
+    Args:
+        session: Session with ``installed_at``.
+        settings: Application settings.
+
+    Returns:
+        None when nothing changed, else a short reason.
+    """
+    argv = ["find", VENV_DIR, SNAPSHOT_DIR, "-newerct", f"@{session.installed_at}", "-print", "-quit"]
+    result = await docker(build_exec_args(session.name, argv, settings), settings)
+    if result.timed_out or result.exit_code != 0:
+        return "check_failed"
+    return "changed" if capped_text(result.stdout).strip() else None
+
+
+async def reset_workspace(session: SandboxSession, settings: Settings) -> bool:
+    """Kill leftovers and put ``/work`` back to the snapshot: a fresh repo, empty out and home, no uv cache, empty
+    ``/tmp`` and ``/dev/shm``, and nothing else in ``/work`` but the venv and the snapshot.
+
+    Args:
+        session: Live session.
+        settings: Application settings.
+
+    Returns:
+        True when the reset worked and the layout checked out.
+    """
+    await docker(build_exec_args(session.name, KILL_LEFTOVERS, settings), settings)
+    result = await docker(build_exec_args(session.name, ["sh", "-c", RESET_SCRIPT], settings), settings)
+    ok = not result.timed_out and result.exit_code == 0 and capped_text(result.stdout).strip().endswith(RESET_OK)
+    if not ok:
+        logger.warning("sandbox_reset_failed", extra={"container": session.name, "exit_code": result.exit_code})
+    return ok
+
+
+def safe_session_path(path: str) -> bool:
+    """Tell whether a path may be written into the session's repository.
+
+    Args:
+        path: Relative path from the agent.
+
+    Returns:
+        True for a plain relative path without ``..``, ``.git`` or hidden parts.
+    """
+    parts = path.split("/")
+    return (
+        SAFE_RELATIVE_PATH.fullmatch(path) is not None
+        and all(part and not part.startswith(".") for part in parts)
+        and GIT_DIR_NAME not in parts
     )
-    return report
+
+
+def build_files_tar(files: dict[str, str], dest: Path) -> None:
+    """Write text files into a tar for ``docker exec ... tar -x`` (blocking).
+
+    Members get the current time, not ``TAR_MTIME``: a patched source file must never match a cached ``.pyc`` of
+    the original by modification time and size.
+
+    Args:
+        files: Relative path to UTF-8 text.
+        dest: Tar file to write.
+
+    Raises:
+        ValueError: When a path is not safe (callers validate first; this is a programming error).
+    """
+    now = int(time.time())
+    with tarfile.open(dest, "w", format=tarfile.PAX_FORMAT) as archive:
+        for path, text in sorted(files.items()):
+            if not safe_session_path(path):
+                raise ValueError(f"unsafe session path: {path!r}")
+            data = text.encode("utf-8")
+            member = tarfile.TarInfo(path)
+            member.size = len(data)
+            member.mode = 0o644
+            member.mtime = now
+            archive.addfile(member, io.BytesIO(data))
+
+
+async def write_session_files(session: SandboxSession, files: dict[str, str], settings: Settings) -> None:
+    """Copy text files into the session's repository.
+
+    Args:
+        session: Live session.
+        files: Relative path to text.
+        settings: Application settings.
+
+    Raises:
+        AppError: SANDBOX_FAILED when the copy fails.
+    """
+    if not files or session.work_dir is None:
+        return
+    tar_path = session.work_dir / f"session-files-{session.execs}.tar"
+    await asyncio.to_thread(build_files_tar, files, tar_path)
+    try:
+        copy = build_exec_args(
+            session.name,
+            ["tar", "-x", "-f", "-", "-C", REPO_DIR, "--no-same-owner", "--no-same-permissions"],
+            settings,
+            interactive=True,
+        )
+        await docker_control(copy, settings, "copy_files", stdin_path=tar_path)
+    finally:
+        await asyncio.to_thread(tar_path.unlink, True)
+
+
+def build_session_pytest_argv(
+    settings: Settings, timeout_s: float, targets: list[str], per_test_timeout_s: float | None = None
+) -> list[str]:
+    """Build the pytest command of one session run, killed inside the container when it overruns.
+
+    Args:
+        settings: Application settings.
+        timeout_s: Wall-clock limit of the whole run.
+        targets: Test files or node IDs; empty for the whole suite.
+        per_test_timeout_s: pytest-timeout limit per test; ``timeout_s`` when None.
+
+    Returns:
+        The command inside the container.
+    """
+    pytest_argv = [
+        VENV_PYTHON,
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        f"--junitxml={SESSION_JUNIT_PATH}",
+        "-o",
+        "junit_family=xunit2",
+        f"--timeout={per_test_timeout_s or timeout_s:g}",
+        "--timeout-method=signal",
+        "--color=no",
+        "-q",
+        "-rN",
+        *targets,
+    ]
+    return ["timeout", "-s", "KILL", f"{timeout_s + settings.sandbox_control_timeout_s:g}", *pytest_argv]
+
+
+async def rebuild_session(session: SandboxSession, settings: Settings) -> None:
+    """Replace a tainted container with a fresh one: copy in, install, cut the network, snapshot. No baseline.
+
+    Args:
+        session: Tainted session.
+        settings: Application settings (``session_max_rebuilds``).
+    """
+    if session.plan is None or session.tar_path is None or session.rebuilds >= settings.session_max_rebuilds:
+        session.live = False
+        session.unusable_reason = "rebuild_limit"
+        return
+    session.rebuilds += 1
+    logger.warning("sandbox_session_rebuild", extra={"container": session.name, "rebuilds": session.rebuilds})
+    await remove_container(session.name, settings)
+    info = SandboxInfo(image_id=session.image_id, pythons=(session.plan.python,))
+    await start_container(session.name, session.labels, info, session.plan, session.tar_path, settings)
+    install = await install_dependencies(session.name, session.plan, settings)
+    if install is not None and (install.timed_out or install.exit_code != 0):
+        session.live = False
+        session.unusable_reason = "rebuild_install_failed"
+        return
+    await isolate(session.name, session.plan, settings)
+    session.installed_at = await snapshot_repo(session.name, settings)
+    session.tainted = False
+
+
+async def ensure_clean(session: SandboxSession, settings: Settings) -> bool:
+    """Make the session ready for the next run: rebuild it when tainted, then reset its workspace.
+
+    A reset that fails taints the session and gets one rebuild.
+
+    Args:
+        session: Session.
+        settings: Application settings.
+
+    Returns:
+        True when the workspace is clean; False when the session can no longer be used.
+    """
+    for _ in range(2):
+        if session.tainted:
+            await rebuild_session(session, settings)
+        if not session.live:
+            return False
+        if await reset_workspace(session, settings):
+            return True
+        session.tainted = True
+    return False
+
+
+async def exec_in_session(
+    session: SandboxSession,
+    files: dict[str, str],
+    targets: list[str],
+    timeout_s: float,
+    settings: Settings,
+    per_test_timeout_s: float | None = None,
+) -> SessionExec | None:
+    """Run pytest once in the session, on a workspace reset to the snapshot, then check for tampering.
+
+    Runs are serialized per session. Before each run the workspace is reset; after it every process is killed and
+    the venv and snapshot are checked by change time. A run that changed them comes back ``tampered`` and the
+    session is rebuilt before the next run.
+
+    Args:
+        session: Live session.
+        files: Files to add to or replace in the repository first (relative path to text).
+        targets: Test files or node IDs; empty for the whole suite.
+        timeout_s: Wall-clock limit of this run.
+        settings: Application settings.
+        per_test_timeout_s: Limit per test; ``timeout_s`` when None.
+
+    Returns:
+        The run's result, or None when the session can no longer be used.
+
+    Raises:
+        AppError: SANDBOX_UNAVAILABLE or SANDBOX_FAILED when docker breaks.
+    """
+    async with session.lock:
+        if not await ensure_clean(session, settings):
+            return None
+        session.execs += 1
+        await write_session_files(session, files, settings)
+        argv = build_session_pytest_argv(settings, timeout_s, targets, per_test_timeout_s)
+        args = build_exec_args(session.name, argv, settings, workdir=REPO_DIR)
+        result = await docker(args, settings, timeout_s=timeout_s + 2 * settings.sandbox_control_timeout_s)
+        timed_out = result.timed_out or result.exit_code in SIGKILL_EXIT_CODES
+        junit = await fetch_junit(session.name, settings, SESSION_JUNIT_PATH, keep_details=True)
+        await docker(build_exec_args(session.name, KILL_LEFTOVERS, settings), settings)
+        changed = await environment_changed(session, settings)
+        if changed is not None:
+            session.tainted = True
+            logger.warning("sandbox_session_tampered", extra={"container": session.name, "reason": changed})
+        return SessionExec(
+            exit_code=None if result.timed_out else result.exit_code,
+            timed_out=timed_out,
+            duration_s=result.duration_s,
+            output=combined_output(result),
+            output_truncated=result.stdout.truncated or result.stderr.truncated,
+            junit=junit,
+            tampered=changed is not None,
+            tamper_reason=changed,
+        )
 
 
 async def list_sandbox_containers(settings: Settings) -> list[ContainerInfo]:

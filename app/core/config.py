@@ -11,6 +11,7 @@ HEARTBEATS_PER_LEASE = 3
 SANDBOX_CONTROL_ALLOWANCE = 4
 SCAN_TOOL_COUNT = 2
 SCAN_CONTROL_ALLOWANCE = 4
+AGENT_CONTROL_ALLOWANCE = 4
 IMAGE_REF_PATTERN = r"^[a-z0-9][a-z0-9._/-]{0,127}(:[A-Za-z0-9._-]{1,128})?$"
 IMAGE_ID_PATTERN = r"^sha256:[0-9a-f]{64}$"
 DOCKER_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
@@ -21,6 +22,34 @@ LLM_BASE_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+
 LLM_MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
 
 
+def agent_hard_limit_s(settings: "Settings") -> float:
+    """Longest the agent phase may run: the verify soft deadline plus one LLM call and one repro run that started
+    just before it, then (when fixing is on) the fix soft deadline plus one LLM call and one full suite run, each
+    with a few docker control calls.
+
+    Args:
+        settings: Application settings.
+
+    Returns:
+        Seconds.
+    """
+    verify = (
+        settings.agent_verify_timeout_s
+        + settings.llm_call_timeout_s
+        + settings.session_exec_timeout_s
+        + AGENT_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
+    )
+    if not settings.agent_fix_enabled:
+        return verify
+    return (
+        verify
+        + settings.agent_fix_timeout_s
+        + settings.llm_call_timeout_s
+        + settings.sandbox_test_timeout_s
+        + AGENT_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
+    )
+
+
 def pipeline_budget_s(settings: "Settings") -> float:
     """Longest time the pipeline's own step limits allow, before the map and database work.
 
@@ -29,7 +58,8 @@ def pipeline_budget_s(settings: "Settings") -> float:
 
     Returns:
         ``clone + install + test + SANDBOX_CONTROL_ALLOWANCE x control`` for the baseline, plus
-        ``SCAN_TOOL_COUNT x scan tool + SCAN_CONTROL_ALLOWANCE x control`` for the scan, in seconds.
+        ``SCAN_TOOL_COUNT x scan tool + SCAN_CONTROL_ALLOWANCE x control`` for the scan, plus the agent phase's hard
+        limit when the agent is enabled, in seconds.
     """
     return (
         settings.clone_timeout_s
@@ -38,6 +68,7 @@ def pipeline_budget_s(settings: "Settings") -> float:
         + SANDBOX_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
         + SCAN_TOOL_COUNT * settings.scan_tool_timeout_s
         + SCAN_CONTROL_ALLOWANCE * settings.sandbox_control_timeout_s
+        + (agent_hard_limit_s(settings) if settings.agent_enabled else 0.0)
     )
 
 
@@ -62,7 +93,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.7.0"
+    app_version: str = "0.8.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
@@ -138,7 +169,7 @@ class Settings(BaseSettings):
     worker_retry_max_delay_s: float = Field(default=300.0, ge=0)
     worker_shutdown_grace_s: float = Field(default=30.0, ge=0)
     worker_db_error_backoff_s: float = Field(default=5.0, gt=0)
-    run_job_timeout_s: float = Field(default=1020.0, gt=0)
+    run_job_timeout_s: float = Field(default=3300.0, gt=0)
     workspace_ttl_s: int = Field(default=3600, ge=0)
     workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
     max_queued_runs: int = Field(default=100, ge=1)
@@ -178,9 +209,12 @@ class Settings(BaseSettings):
     sandbox_max_config_bytes: int = Field(default=256 * 1024, ge=1024)
     sandbox_python_versions: tuple[str, ...] = ("3.12", "3.13")
     sandbox_default_python: str = "3.13"
-    sandbox_container_max_age_s: int = Field(default=1800, ge=60)
+    sandbox_container_max_age_s: int = Field(default=4200, ge=60)
     sandbox_sweep_interval_s: float = Field(default=60.0, gt=0)
     baseline_max_stored_tests: int = Field(default=2000, ge=1)
+    session_exec_timeout_s: float = Field(default=60.0, gt=0)
+    session_max_rebuilds: int = Field(default=2, ge=0, le=10)
+    session_details_chars: int = Field(default=8000, ge=500)
     scan_tool_timeout_s: float = Field(default=60.0, gt=0)
     scan_max_output_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
     scan_max_findings: int = Field(default=500, ge=1)
@@ -201,6 +235,9 @@ class Settings(BaseSettings):
     llm_groq_tpm: int = Field(default=8000, ge=100)
     llm_groq_json_schema: bool = True
     llm_groq_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    llm_groq_small_model: str | None = Field(default="openai/gpt-oss-20b", pattern=LLM_MODEL_PATTERN)
+    llm_groq_small_rpm: int = Field(default=30, ge=1)
+    llm_groq_small_tpm: int = Field(default=8000, ge=100)
     llm_openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", pattern=LLM_BASE_URL_PATTERN)
     llm_openrouter_model: str = Field(default="recursive/flint-v1.1:free", pattern=LLM_MODEL_PATTERN)
     llm_openrouter_rpm: int = Field(default=20, ge=1)
@@ -227,6 +264,38 @@ class Settings(BaseSettings):
     llm_max_error_chars: int = Field(default=300, ge=50)
     llm_probe_max_models: int = Field(default=8, ge=1, le=50)
     llm_max_connections: int = Field(default=10, ge=1)
+    agent_enabled: bool = True
+    agent_max_hypotheses: int = Field(default=8, ge=1, le=20)
+    agent_max_verify: int = Field(default=5, ge=1, le=20)
+    agent_hunt_max_tool_calls: int = Field(default=4, ge=0, le=10)
+    agent_verify_max_tool_calls: int = Field(default=2, ge=0, le=10)
+    agent_verify_attempts: int = Field(default=2, ge=1, le=5)
+    agent_llm_concurrency: int = Field(default=2, ge=1, le=8)
+    agent_max_llm_calls: int = Field(default=40, ge=1, le=500)
+    agent_min_call_tokens: int = Field(default=3000, ge=100)
+    agent_verify_timeout_s: float = Field(default=720.0, gt=0)
+    agent_hunt_map_tokens: int = Field(default=1000, ge=100)
+    agent_hunt_max_findings: int = Field(default=15, ge=0, le=100)
+    agent_hunt_max_failing_tests: int = Field(default=10, ge=0, le=100)
+    agent_read_max_lines: int = Field(default=150, ge=10, le=1000)
+    agent_tool_result_max_chars: int = Field(default=3000, ge=500)
+    agent_search_max_hits: int = Field(default=30, ge=1, le=500)
+    agent_context_max_lines: int = Field(default=80, ge=10, le=400)
+    agent_repro_max_chars: int = Field(default=6000, ge=500)
+    agent_max_test_functions: int = Field(default=3, ge=1, le=10)
+    agent_output_max_chars: int = Field(default=6000, ge=500)
+    agent_fix_enabled: bool = True
+    agent_fix_attempts: int = Field(default=3, ge=1, le=5)
+    agent_fix_max_tool_calls: int = Field(default=2, ge=0, le=10)
+    agent_fix_timeout_s: float = Field(default=600.0, gt=0)
+    agent_fix_max_edits: int = Field(default=5, ge=1, le=20)
+    agent_fix_max_files: int = Field(default=2, ge=1, le=10)
+    agent_fix_max_edit_chars: int = Field(default=4000, ge=100)
+    agent_fix_max_diff_lines: int = Field(default=80, ge=2)
+    agent_fix_max_listed_tests: int = Field(default=20, ge=1, le=200)
+    report_max_suggestions: int = Field(default=50, ge=0)
+    report_output_max_chars: int = Field(default=2000, ge=200)
+    report_markdown_max_chars: int = Field(default=60_000, ge=5000, le=65_000)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
@@ -252,6 +321,10 @@ class Settings(BaseSettings):
                 "clone_timeout_s + sandbox_install_timeout_s + sandbox_test_timeout_s "
                 f"+ {SCAN_TOOL_COUNT} x scan_tool_timeout_s "
                 f"+ {SANDBOX_CONTROL_ALLOWANCE + SCAN_CONTROL_ALLOWANCE} x sandbox_control_timeout_s "
+                "+ the agent phase limit (agent_verify_timeout_s + llm_call_timeout_s + session_exec_timeout_s "
+                f"+ {AGENT_CONTROL_ALLOWANCE} x sandbox_control_timeout_s, when agent_enabled; plus "
+                "agent_fix_timeout_s + llm_call_timeout_s + sandbox_test_timeout_s "
+                f"+ {AGENT_CONTROL_ALLOWANCE} x sandbox_control_timeout_s, when agent_fix_enabled) "
                 "must be smaller than run_job_timeout_s"
             )
         if heartbeat_interval_s(self.worker_lease_s) + self.worker_lease_safety_margin_s >= self.worker_lease_s:
@@ -312,16 +385,18 @@ class Settings(BaseSettings):
     def check_llm_limits(self) -> "Settings":
         """Reject LLM settings that could never work.
 
-        A request is refused when its prompt plus output reservation does not fit in a provider's tokens-per-minute
-        bucket, so the largest allowed request must fit in every provider of the chain. The whole-call timeout must
-        leave room for the read timeout, so a slow read ends with its own error first.
+        A request is refused when its prompt plus output reservation does not fit in a model's tokens-per-minute
+        bucket, so the largest allowed request must fit in every model of the chain, including Groq's small model.
+        The small model must differ from the main one, because Groq's limits are per model. The whole-call timeout
+        must leave room for the read timeout, so a slow read ends with its own error first.
 
         Returns:
             The unchanged settings.
 
         Raises:
             ValueError: When the provider order is empty or repeats a provider, the largest request does not fit a
-                provider's TPM limit, or ``llm_read_timeout_s`` is not smaller than ``llm_call_timeout_s``.
+                model's TPM limit, the small Groq model equals the main one, or ``llm_read_timeout_s`` is not smaller
+                than ``llm_call_timeout_s``.
         """
         if not self.llm_provider_order or len(set(self.llm_provider_order)) != len(self.llm_provider_order):
             raise ValueError("llm_provider_order must list each provider once")
@@ -330,8 +405,36 @@ class Settings(BaseSettings):
         for provider in self.llm_provider_order:
             if largest_request > tpm_by_provider[provider]:
                 raise ValueError(f"llm_max_prompt_tokens + llm_max_output_tokens must fit llm_{provider}_tpm")
+        if "groq" in self.llm_provider_order and self.llm_groq_small_model is not None:
+            if self.llm_groq_small_model == self.llm_groq_model:
+                raise ValueError("llm_groq_small_model must differ from llm_groq_model")
+            if largest_request > self.llm_groq_small_tpm:
+                raise ValueError("llm_max_prompt_tokens + llm_max_output_tokens must fit llm_groq_small_tpm")
         if self.llm_read_timeout_s >= self.llm_call_timeout_s:
             raise ValueError("llm_read_timeout_s must be smaller than llm_call_timeout_s")
+        return self
+
+    @model_validator(mode="after")
+    def check_agent_limits(self) -> "Settings":
+        """Reject agent settings that could not work together (only checked while the agent is enabled).
+
+        The agent verifies a subset of what it hunts, its map must leave room in the prompt for the instructions and
+        a tool result, and a session test run must end before the sandbox's whole test limit.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When one of these rules is broken.
+        """
+        if not self.agent_enabled:
+            return self
+        if self.agent_max_verify > self.agent_max_hypotheses:
+            raise ValueError("agent_max_verify must not be larger than agent_max_hypotheses")
+        if self.agent_hunt_map_tokens * 2 >= self.llm_max_prompt_tokens:
+            raise ValueError("agent_hunt_map_tokens must be smaller than half of llm_max_prompt_tokens")
+        if self.session_exec_timeout_s >= self.sandbox_test_timeout_s:
+            raise ValueError("session_exec_timeout_s must be smaller than sandbox_test_timeout_s")
         return self
 
     @field_validator("log_level", mode="before")

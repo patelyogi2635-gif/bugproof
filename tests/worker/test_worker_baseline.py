@@ -16,9 +16,9 @@ from app.runs.model import EventType, RunRecord, RunStatus
 from app.runs.repository import get_run, insert_run, list_events
 from app.sandbox.model import BaselineStatus, SandboxReport, StoredBaseline, TestCaseResult, TestOutcome
 from app.sandbox.repository import get_baseline, upsert_baseline
-from app.worker.controller import claim_one, finish_job, run_pipeline, run_worker
-from app.worker.model import JobOutcome, OutcomeKind, PipelineResult
+from app.worker.controller import checkpoint_baseline, claim_one, run_pipeline, run_worker
 from tests.scanners.fakes import empty_scan
+from tests.worker.fakes import as_session
 
 FIXTURE_REPO = Path(__file__).resolve().parents[1] / "repomap" / "fixtures" / "sample_repo"
 REPO = "pallets/itsdangerous"
@@ -104,7 +104,7 @@ def sandbox_returning(report: SandboxReport) -> Callable[[RunRecord, Path, Setti
 async def test_repo_outcome_still_ends_done_with_its_baseline(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
     sandbox = sandbox_returning(report_of([], BaselineStatus.INSTALL_FAILED))
-    pipeline = partial(run_pipeline, sandbox=sandbox, scanner=empty_scan, clone=copy_fixture)
+    pipeline = partial(run_pipeline, sandbox=as_session(sandbox), scanner=empty_scan, clone=copy_fixture)
 
     await drive_until(db_engine, settings, pipeline, run.id, RunStatus.DONE)
 
@@ -126,7 +126,7 @@ async def test_unavailable_sandbox_is_retried(db_engine: AsyncEngine, settings: 
     await drive_until(
         db_engine,
         settings,
-        partial(run_pipeline, sandbox=flaky, scanner=empty_scan, clone=copy_fixture),
+        partial(run_pipeline, sandbox=as_session(flaky), scanner=empty_scan, clone=copy_fixture),
         run.id,
         RunStatus.DONE,
     )
@@ -146,7 +146,7 @@ async def test_broken_sandbox_fails_the_run_without_a_baseline(db_engine: AsyncE
     await drive_until(
         db_engine,
         settings,
-        partial(run_pipeline, sandbox=broken, scanner=empty_scan, clone=copy_fixture),
+        partial(run_pipeline, sandbox=as_session(broken), scanner=empty_scan, clone=copy_fixture),
         run.id,
         RunStatus.FAILED,
     )
@@ -161,7 +161,7 @@ async def test_stored_tests_are_capped_with_failures_kept(db_engine: AsyncEngine
     capped = settings.model_copy(update={"baseline_max_stored_tests": 2})
     outcomes = [TestOutcome.PASSED] * 5 + [TestOutcome.FAILED] + [TestOutcome.PASSED] * 3
     pipeline = partial(
-        run_pipeline, sandbox=sandbox_returning(report_of(outcomes)), scanner=empty_scan, clone=copy_fixture
+        run_pipeline, sandbox=as_session(sandbox_returning(report_of(outcomes))), scanner=empty_scan, clone=copy_fixture
     )
 
     await drive_until(db_engine, capped, pipeline, run.id, RunStatus.DONE)
@@ -181,11 +181,11 @@ async def test_lost_lease_stores_no_baseline(db_engine: AsyncEngine, settings: S
     claimed = await claim_one(db_engine, settings, WORKER)
     assert claimed is not None and claimed.id == run.id
     stale = claimed.model_copy(update={"lease_token": uuid4()})
-    result = PipelineResult(map_schema_version=1, map_config_hash="h", baseline=report_of([TestOutcome.PASSED]))
 
-    record = await finish_job(db_engine, stale, settings, JobOutcome(kind=OutcomeKind.COMPLETE), result)
+    with pytest.raises(AppError) as caught:
+        await checkpoint_baseline(db_engine, stale, settings, report_of([TestOutcome.PASSED]))
 
-    assert record is None
+    assert caught.value.code == ErrorCode.LEASE_LOST
     assert await stored(db_engine, settings, run.id) is None
     assert (await load(db_engine, settings, run.id)).status == RunStatus.RUNNING
 

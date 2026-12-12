@@ -6,17 +6,39 @@ import re
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.agent.controller import resume_state, run_agent_phase, summarize
+from app.agent.model import (
+    AgentContext,
+    AgentPhase,
+    AgentStore,
+    AgentSummary,
+    FixResult,
+    FixStatus,
+    HypothesisRecord,
+    Verdict,
+)
+from app.agent.repository import (
+    load_agent_progress,
+    store_agent_summary,
+    store_fix,
+    store_hypotheses,
+    store_verdict,
+)
 from app.core.config import Settings, heartbeat_interval_s
 from app.core.db import transaction
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
 from app.core.http import jittered_backoff
 from app.core.logging import run_id_var
+from app.llm.model import LLMRuntime
+from app.llm.repository import count_answered_calls, load_run_budget
 from app.repomap.controller import dump_repo_map, map_config_hash, map_repo
 from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
 from app.repomap.repository import get_cached_map, store_map
@@ -29,12 +51,20 @@ from app.runs.repository import (
     extend_lease,
     fail_run,
     get_run_statuses,
+    hold_run_lease,
     lock_expired_runs,
     requeue_run,
     store_scan,
 )
-from app.sandbox.controller import is_too_old, list_sandbox_containers, remove_container, run_baseline, trim_for_storage
-from app.sandbox.model import ContainerInfo, SandboxInfo, SandboxReport
+from app.sandbox.controller import (
+    exec_in_session,
+    is_too_old,
+    list_sandbox_containers,
+    open_sandbox_session,
+    remove_container,
+    trim_for_storage,
+)
+from app.sandbox.model import ContainerInfo, SandboxInfo, SandboxReport, SandboxSession, SessionExec
 from app.sandbox.repository import upsert_baseline
 from app.scanners.controller import run_scan, scan_summary_event
 from app.scanners.model import ScanReport
@@ -59,6 +89,7 @@ TRANSIENT_CODES = frozenset(
         ErrorCode.DB_UNAVAILABLE,
         ErrorCode.SERVER_BUSY,
         ErrorCode.SANDBOX_UNAVAILABLE,
+        ErrorCode.LLM_UNAVAILABLE,
     }
 )
 PERMANENT_CLONE_REASONS = frozenset({"git_missing", "sha_mismatch", "exists", "invalid_repo_name"})
@@ -72,8 +103,11 @@ Renewer = Callable[[], Awaitable[bool]]
 Cloner = Callable[[RunRecord, Path, Settings], Awaitable[None]]
 Mapper = Callable[[Path, Settings], Awaitable[RepoMap]]
 Pipeline = Callable[[RunRecord, Path, AsyncEngine, Settings], Awaitable[PipelineResult]]
-Sandbox = Callable[[RunRecord, Path, Settings], Awaitable[SandboxReport]]
+Sandbox = Callable[[RunRecord, Path, Settings], AbstractAsyncContextManager[SandboxSession]]
 Scanner = Callable[[RunRecord, Path, Settings], Awaitable[ScanReport]]
+AgentStep = Callable[
+    [RunRecord, Path, AsyncEngine, Settings, SandboxSession, RepoMap, ScanReport], Awaitable[AgentSummary]
+]
 ContainerSweeper = Callable[[AsyncEngine, Settings], Awaitable[int]]
 
 
@@ -332,7 +366,7 @@ async def clone_commit(run: RunRecord, workspace: Path, settings: Settings) -> N
 
 async def load_or_build_map(
     run: RunRecord, workspace: Path, engine: AsyncEngine, settings: Settings, mapper: Mapper
-) -> PipelineResult:
+) -> tuple[PipelineResult, RepoMap]:
     """Reuse the stored map of this commit and configuration, or build and store it.
 
     Args:
@@ -343,7 +377,7 @@ async def load_or_build_map(
         mapper: Builds the map (``map_repo``; replaceable in tests).
 
     Returns:
-        The cache key of the stored map and whether it came from the cache.
+        The cache key of the stored map with whether it came from the cache, and the map itself.
     """
     config_hash = map_config_hash(settings)
     async with transaction(engine, settings) as conn:
@@ -352,28 +386,32 @@ async def load_or_build_map(
         repo_map = await mapper(workspace, settings)
         async with transaction(engine, settings) as conn:
             await store_map(conn, run.commit_sha, REPO_MAP_SCHEMA_VERSION, config_hash, dump_repo_map(repo_map))
-    return PipelineResult(
+    else:
+        repo_map = await asyncio.to_thread(RepoMap.model_validate_json, cached)
+    result = PipelineResult(
         map_schema_version=REPO_MAP_SCHEMA_VERSION, map_config_hash=config_hash, map_cached=cached is not None
     )
+    return result, repo_map
 
 
 def make_sandbox(info: SandboxInfo) -> Sandbox:
-    """Build the real baseline step for a checked sandbox image.
+    """Build the real baseline step for a checked sandbox image: a session that takes the baseline and stays open
+    for the agent's test runs.
 
     The container is named after the run and the full lease token, so the container sweeper can tell the current
-    attempt's container from an older one. The repository tar file goes into the attempt folder, next to the checkout.
+    attempt's container from an older one. Tar files go into the attempt folder, next to the checkout.
 
     Args:
         info: Result of ``check_sandbox_ready`` at worker start.
 
     Returns:
-        Async function that runs the baseline of a claimed run.
+        Function that opens the sandbox session of a claimed run.
     """
 
-    async def sandbox(run: RunRecord, workspace: Path, settings: Settings) -> SandboxReport:
+    def sandbox(run: RunRecord, workspace: Path, settings: Settings) -> AbstractAsyncContextManager[SandboxSession]:
         if run.lease_token is None:
             raise ValueError("the sandbox step needs a claimed run")
-        return await run_baseline(workspace, workspace.parent, run.id, run.lease_token.hex, info, settings)
+        return open_sandbox_session(workspace, workspace.parent, run.id, run.lease_token.hex, info, settings)
 
     return sandbox
 
@@ -419,6 +457,226 @@ def baseline_summary(report: SandboxReport) -> dict:
     }
 
 
+async def checkpoint_baseline(engine: AsyncEngine, run: RunRecord, settings: Settings, report: SandboxReport) -> None:
+    """Store the baseline as soon as it is known, fenced by the lease, with its ``baseline_ready`` event.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings (``baseline_max_stored_tests``).
+        report: Baseline report.
+
+    Raises:
+        AppError: LEASE_LOST when the lease moved on; DB_UNAVAILABLE.
+    """
+    trimmed = trim_for_storage(report, settings.baseline_max_stored_tests)
+    async with transaction(engine, settings) as conn:
+        await hold_run_lease(conn, run.id, run.lease_token)
+        await upsert_baseline(conn, run.id, run.commit_sha, trimmed)
+        await append_event(conn, run.id, EventType.BASELINE_READY, baseline_summary(report))
+
+
+async def checkpoint_scan(engine: AsyncEngine, run: RunRecord, settings: Settings, scan: ScanReport) -> None:
+    """Store the scan findings as soon as they are known, fenced by the lease, with their ``scan_ready`` event.
+
+    They must be stored before the agent adds its own findings after them in ``seq`` order.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+        scan: Scan report.
+
+    Raises:
+        AppError: LEASE_LOST when the lease moved on; DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        await hold_run_lease(conn, run.id, run.lease_token)
+        await store_scan(conn, run.id, scan)
+        await append_event(conn, run.id, EventType.SCAN_READY, scan_summary_event(scan))
+
+
+def agent_store(engine: AsyncEngine, run: RunRecord, settings: Settings) -> AgentStore:
+    """Bind the agent's checkpoints to this run and lease: each is one fenced transaction with its event.
+
+    Args:
+        engine: Shared engine.
+        run: Claimed run.
+        settings: Application settings.
+
+    Returns:
+        The store the agent graph writes through.
+    """
+
+    async def save_hypotheses(records: list[HypothesisRecord], summary: AgentSummary) -> dict[str, int]:
+        async with transaction(engine, settings) as conn:
+            await hold_run_lease(conn, run.id, run.lease_token)
+            seqs = await store_hypotheses(conn, run.id, records, summary)
+            await append_event(
+                conn, run.id, EventType.HYPOTHESES_READY, {"hypotheses": len(records), "selected": summary.selected}
+            )
+        return seqs
+
+    async def save_verdict(verdict: Verdict) -> None:
+        async with transaction(engine, settings) as conn:
+            await hold_run_lease(conn, run.id, run.lease_token)
+            await store_verdict(conn, run.id, verdict)
+            await append_event(
+                conn,
+                run.id,
+                EventType.FINDING_VERIFIED,
+                {
+                    "seq": verdict.seq,
+                    "status": verdict.status.value,
+                    "reason": verdict.reason.value if verdict.reason else None,
+                },
+            )
+
+    async def save_fix(fix: FixResult) -> None:
+        async with transaction(engine, settings) as conn:
+            await hold_run_lease(conn, run.id, run.lease_token)
+            await store_fix(conn, run.id, fix)
+            await append_event(
+                conn,
+                run.id,
+                EventType.FINDING_FIXED,
+                {
+                    "seq": fix.seq,
+                    "status": fix.status.value,
+                    "reason": fix.reason.value if fix.reason else None,
+                    "attempts": fix.attempts,
+                    "flagged": fix.status == FixStatus.FIXED and bool(fix.warnings),
+                },
+            )
+
+    async def save_summary(summary: AgentSummary) -> None:
+        async with transaction(engine, settings) as conn:
+            await hold_run_lease(conn, run.id, run.lease_token)
+            await store_agent_summary(conn, run.id, summary)
+            await append_event(conn, run.id, EventType.AGENT_FINISHED, summary.model_dump(mode="json"))
+
+    async def emit_event(event_type: EventType, data: dict) -> None:
+        await emit(engine, run, settings, event_type, data)
+
+    return AgentStore(
+        save_hypotheses=save_hypotheses,
+        save_verdict=save_verdict,
+        save_fix=save_fix,
+        save_summary=save_summary,
+        emit=emit_event,
+    )
+
+
+def agent_skip_reason(session: SandboxSession, runtime: LLMRuntime, settings: Settings) -> str | None:
+    """Tell why the agent phase cannot run for this attempt.
+
+    Args:
+        session: Sandbox session.
+        runtime: LLM runtime.
+        settings: Application settings.
+
+    Returns:
+        A reason, or None when the agent can run.
+    """
+    if not settings.agent_enabled:
+        return "agent_disabled"
+    if not runtime.providers:
+        return "no_llm_provider"
+    if not session.live:
+        return session.unusable_reason or "sandbox_unusable"
+    return None
+
+
+def make_agent(runtime: LLMRuntime, clock: Callable[[], float] = time.monotonic) -> AgentStep:
+    """Build the agent step: hunt, triage, verify and fix, resuming from what earlier attempts stored.
+
+    Args:
+        runtime: The process's LLM runtime.
+        clock: Monotonic clock for the soft deadline.
+
+    Returns:
+        Async function that runs the agent phase of a claimed run.
+    """
+
+    async def agent(
+        run: RunRecord,
+        workspace: Path,
+        engine: AsyncEngine,
+        settings: Settings,
+        session: SandboxSession,
+        repo_map: RepoMap,
+        scan: ScanReport,
+    ) -> AgentSummary:
+        store = agent_store(engine, run, settings)
+        async with transaction(engine, settings) as conn:
+            stored, records = await load_agent_progress(conn, run.id)
+            answered = await count_answered_calls(conn, run.id)
+        if stored is not None and stored.phase == AgentPhase.DONE:
+            return stored
+        budget = await load_run_budget(engine, run.id, settings)
+        skipped = agent_skip_reason(session, runtime, settings)
+        if skipped is not None:
+            summary = AgentSummary(phase=AgentPhase.DONE, skipped_reason=skipped, tokens_used=budget.used)
+            await store.save_summary(summary)
+            return summary
+        ctx = AgentContext(
+            settings=settings,
+            runtime=runtime,
+            budget=budget,
+            repo_dir=workspace,
+            repo_map=repo_map,
+            scan_findings=scan.findings,
+            baseline=session.report,
+            run_repro=partial(run_in_session, session, settings),
+            run_suite=partial(run_suite_in_session, session, settings),
+            store=store,
+            deadline=clock() + settings.agent_verify_timeout_s,
+            clock=clock,
+        )
+        state = resume_state(stored, records)
+        state.llm_calls = answered
+        state = await run_agent_phase(ctx, state)
+        return summarize(ctx, state, AgentPhase.DONE)
+
+    return agent
+
+
+async def run_in_session(
+    session: SandboxSession, settings: Settings, files: dict[str, str], targets: list[str], timeout_s: float
+) -> SessionExec | None:
+    """Adapter from the agent's repro runner signature to ``exec_in_session``.
+
+    Args:
+        session: Live session.
+        settings: Application settings.
+        files: Files to add to the repository.
+        targets: Test files or node IDs.
+        timeout_s: Wall-clock limit.
+
+    Returns:
+        The session run, or None when the session can no longer be used.
+    """
+    return await exec_in_session(session, files, targets, timeout_s, settings)
+
+
+async def run_suite_in_session(
+    session: SandboxSession, settings: Settings, files: dict[str, str]
+) -> SessionExec | None:
+    """Run the repository's whole test suite in the session with some files replaced, under the baseline's limits.
+
+    Args:
+        session: Live session.
+        settings: Application settings (``sandbox_test_timeout_s``, ``sandbox_per_test_timeout_s``).
+        files: Patched files.
+
+    Returns:
+        The session run, or None when the session can no longer be used.
+    """
+    return await exec_in_session(
+        session, files, [], settings.sandbox_test_timeout_s, settings, settings.sandbox_per_test_timeout_s
+    )
+
+
 async def run_pipeline(
     run: RunRecord,
     workspace: Path,
@@ -427,14 +685,17 @@ async def run_pipeline(
     *,
     sandbox: Sandbox,
     scanner: Scanner,
+    agent: AgentStep | None = None,
     clone: Cloner = clone_commit,
     mapper: Mapper = map_repo,
 ) -> PipelineResult:
-    """Pipeline: clone the pinned commit, load or build its repo map, take the test baseline in the sandbox, then
-    run the static scan in its own container.
+    """Pipeline: clone the pinned commit, load or build its repo map, take the test baseline in a sandbox session,
+    run the static scan in its own container, then let the agent hunt, verify and fix bugs in the still-open session.
 
-    A failing install, failing tests or a scanner that breaks describe the repository (or one tool), so they end in
-    a report, not an error. Only sandbox infrastructure problems raise (``SANDBOX_UNAVAILABLE`` is retried,
+    The baseline and the scan are stored as soon as they are known (fenced checkpoints), so the agent's findings
+    come after the scan's in ``seq`` order and a retried attempt can resume the agent. A failing install, failing
+    tests or a scanner that breaks describe the repository (or one tool), so they end in a report, not an error.
+    Only infrastructure problems raise (``SANDBOX_UNAVAILABLE`` and ``LLM_UNAVAILABLE`` are retried,
     ``SANDBOX_FAILED`` fails the run).
 
     Args:
@@ -442,14 +703,15 @@ async def run_pipeline(
         workspace: Fresh folder for this attempt's checkout.
         engine: Shared engine.
         settings: Application settings.
-        sandbox: Baseline step (``make_sandbox(info)``; a fake in tests). Required, so no pipeline skips it by
-            accident.
+        sandbox: Opens the sandbox session (``make_sandbox(info)``; a fake in tests). Required, so no pipeline skips
+            it by accident.
         scanner: Scan step (``make_scanner(info)``; a fake in tests). Required for the same reason.
+        agent: Agent step (``make_agent(runtime)``); the worker always passes it, tests without an LLM leave it out.
         clone: Clone step (replaceable in tests).
         mapper: Map builder (replaceable in tests).
 
     Returns:
-        The repo map cache key, the baseline trimmed for storage, and the scan.
+        The repo map cache key, the baseline trimmed for storage, the scan and the agent summary.
 
     Raises:
         AppError: From any step; LEASE_LOST when the lease moved on between steps.
@@ -458,31 +720,39 @@ async def run_pipeline(
     await clone(run, workspace, settings)
     await emit(engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.CLONE.value})
     await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.MAP.value})
-    result = await load_or_build_map(run, workspace, engine, settings, mapper)
+    result, repo_map = await load_or_build_map(run, workspace, engine, settings, mapper)
     await emit(
         engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.MAP.value, "cached": result.map_cached}
     )
     await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.BASELINE.value})
-    report = await sandbox(run, workspace, settings)
-    await emit(
-        engine,
-        run,
-        settings,
-        EventType.STEP_FINISHED,
-        {
-            "step": PipelineStep.BASELINE.value,
-            **baseline_summary(report),
-            "install_s": round(report.install_duration_s, 1),
-            "test_s": round(report.test_duration_s, 1),
-        },
-    )
-    await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.SCAN.value})
-    scan = await scanner(run, workspace, settings)
-    await emit(
-        engine, run, settings, EventType.STEP_FINISHED, {"step": PipelineStep.SCAN.value, **scan_summary_event(scan)}
-    )
+    async with sandbox(run, workspace, settings) as session:
+        report = session.report
+        await emit(
+            engine,
+            run,
+            settings,
+            EventType.STEP_FINISHED,
+            {
+                "step": PipelineStep.BASELINE.value,
+                **baseline_summary(report),
+                "install_s": round(report.install_duration_s, 1),
+                "test_s": round(report.test_duration_s, 1),
+            },
+        )
+        await checkpoint_baseline(engine, run, settings, report)
+        await emit(engine, run, settings, EventType.STEP_STARTED, {"step": PipelineStep.SCAN.value})
+        scan = await scanner(run, workspace, settings)
+        await emit(
+            engine,
+            run,
+            settings,
+            EventType.STEP_FINISHED,
+            {"step": PipelineStep.SCAN.value, **scan_summary_event(scan)},
+        )
+        await checkpoint_scan(engine, run, settings, scan)
+        summary = await agent(run, workspace, engine, settings, session, repo_map, scan) if agent else None
     baseline = trim_for_storage(report, settings.baseline_max_stored_tests)
-    return result.model_copy(update={"baseline": baseline, "scan": scan})
+    return result.model_copy(update={"baseline": baseline, "scan": scan, "agent": summary})
 
 
 async def run_attempt(
@@ -520,10 +790,10 @@ async def run_attempt(
 async def finish_job(
     engine: AsyncEngine, run: RunRecord, settings: Settings, outcome: JobOutcome, result: PipelineResult | None
 ) -> RunRecord | None:
-    """Write the attempt's outcome, its baseline, its scan findings and its events in one fenced transaction.
+    """Write the attempt's outcome and its events in one fenced transaction.
 
-    The baseline and the findings are stored only after ``complete_run`` matched our lease, so a worker that lost
-    its lease can never store them.
+    The baseline, the scan and the agent's work were already stored by fenced checkpoints during the run; completion
+    adds the map key, ``map_ready`` and the final status.
 
     Args:
         engine: Shared engine.
@@ -550,12 +820,6 @@ async def finish_job(
                     EventType.MAP_READY,
                     {"schema_version": result.map_schema_version, "cached": result.map_cached},
                 )
-                if result.baseline is not None:
-                    await upsert_baseline(conn, run.id, run.commit_sha, result.baseline)
-                    await append_event(conn, run.id, EventType.BASELINE_READY, baseline_summary(result.baseline))
-                if result.scan is not None:
-                    await store_scan(conn, run.id, result.scan)
-                    await append_event(conn, run.id, EventType.SCAN_READY, scan_summary_event(result.scan))
                 await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.DONE.value})
             return record
         if outcome.kind == OutcomeKind.RETRY:

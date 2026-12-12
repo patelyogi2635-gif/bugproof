@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, Request, Response, status
+from fastapi import APIRouter, Header, Path, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.core.config import SettingsDep
@@ -11,6 +11,7 @@ from app.runs.controller import (
     create_run,
     ensure_stream_capacity,
     get_run_baseline,
+    get_run_finding,
     get_run_findings,
     get_run_map,
     get_run_or_404,
@@ -18,7 +19,18 @@ from app.runs.controller import (
     resolve_start_seq,
     stream_run_events,
 )
-from app.runs.model import BaselineOut, FindingPage, RunCreate, RunMapOut, RunOut, RunPage, RunStatus
+from app.runs.model import (
+    BaselineOut,
+    FindingDetail,
+    FindingPage,
+    FindingSource,
+    FindingStatus,
+    RunCreate,
+    RunMapOut,
+    RunOut,
+    RunPage,
+    RunStatus,
+)
 from app.sandbox.model import TestOutcome
 from app.scanners.model import ScanTool, Severity
 
@@ -123,6 +135,19 @@ async def get_run_findings_endpoint(
     rule: Annotated[
         str | None, Query(max_length=40, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Only this rule ID.")
     ] = None,
+    source: Annotated[FindingSource | None, Query(description="Only scanner leads or only agent findings.")] = None,
+    status_: Annotated[
+        FindingStatus | None, Query(alias="status", description="Only this status, for example `confirmed`.")
+    ] = None,
 ) -> FindingPage:
-    """List a run's static-scan findings, most severe first. They are unverified leads, not confirmed bugs."""
-    return await get_run_findings(engine, run_id, settings, limit, cursor, severity, tool, rule)
+    """List a run's findings: scan leads (most severe first), then the agent's hypotheses. Only `confirmed` findings
+    are proven by a failing test."""
+    return await get_run_findings(engine, run_id, settings, limit, cursor, severity, tool, rule, source, status_)
+
+
+@router.get("/{run_id}/findings/{seq}", response_model=FindingDetail)
+async def get_run_finding_endpoint(
+    run_id: UUID, seq: Annotated[int, Path(ge=1, le=2_147_483_647)], engine: EngineDep, settings: SettingsDep
+) -> FindingDetail:
+    """Get one finding with its proof: the generated repro test, its failure output and the cited evidence."""
+    return await get_run_finding(engine, run_id, seq, settings)

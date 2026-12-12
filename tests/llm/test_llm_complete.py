@@ -6,10 +6,14 @@ import pytest
 
 from app.core.errors import AppError, ErrorCode
 from app.llm.controller import complete, estimate_prompt_tokens, new_run_budget
-from app.llm.model import CallRecord, CallStatus, ProviderName, RunBudget
+from app.llm.model import CallRecord, CallStatus, ModelTier, ProviderName, RunBudget
 from tests.llm.fakes import (
     GROQ_HOST,
     GROQ_KEY,
+    GROQ_MAIN,
+    GROQ_MAIN_MODEL,
+    GROQ_SMALL,
+    GROQ_SMALL_MODEL,
     HANG_S,
     OPENROUTER_HOST,
     OPENROUTER_KEY,
@@ -161,13 +165,26 @@ async def test_all_providers_down_raises_llm_unavailable() -> None:
 
     assert caught.value.code == ErrorCode.LLM_UNAVAILABLE
     assert caught.value.details["providers"] == [
-        {"provider": "groq", "status": "rate_limited", "error_code": None, "attempts": 1},
-        {"provider": "openrouter", "status": "bad_request", "error_code": "model_not_found", "attempts": 1},
+        {
+            "provider": "groq",
+            "model": GROQ_MAIN_MODEL,
+            "status": "rate_limited",
+            "error_code": None,
+            "attempts": 1,
+        },
+        {
+            "provider": "openrouter",
+            "model": "recursive/flint-v1.1:free",
+            "status": "bad_request",
+            "error_code": "model_not_found",
+            "attempts": 1,
+        },
     ]
     assert caught.value.details["retry_after_s"] == 12
 
 
-async def test_no_configured_provider_fails_cleanly() -> None:
+async def test_no_configured_provider_fails_cleanly(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="app.llm.controller")
     fake = fake_llm({}, llm_settings(groq_api_key=None, openrouter_api_key=None))
 
     with pytest.raises(AppError) as caught:
@@ -175,6 +192,12 @@ async def test_no_configured_provider_fails_cleanly() -> None:
 
     assert caught.value.code == ErrorCode.LLM_UNAVAILABLE
     assert caught.value.details == {"reason": "no_provider_configured"}
+    logged = [record for record in caplog.records if record.getMessage() == "llm_no_providers_configured"]
+    assert len(logged) == 1
+    assert logged[0].levelno == logging.ERROR
+    assert logged[0].provider_order == ["groq", "openrouter"]
+    assert logged[0].step == "test"
+    assert fake.requests == []
 
 
 async def test_auth_failure_opens_the_breaker_for_the_auth_cooldown() -> None:
@@ -320,6 +343,7 @@ async def test_concurrent_calls_never_exceed_tpm_or_the_run_budget() -> None:
     estimate = estimate_prompt_tokens(request, 3.0) + max_tokens
     settings = llm_settings(
         llm_max_prompt_tokens=100,
+        agent_enabled=False,
         llm_max_output_tokens=max_tokens,
         llm_groq_tpm=3 * estimate + 1,
         llm_groq_rpm=1000,
@@ -349,3 +373,63 @@ async def test_concurrent_calls_never_exceed_tpm_or_the_run_budget() -> None:
     assert budget.reserved == 0
     assert sum(record.charged_tokens for record in fake.records) == budget.used
     assert all(record.status in {CallStatus.OK, CallStatus.BUDGET_EXCEEDED} for record in fake.records)
+
+
+def two_model_settings(**overrides: object):
+    return llm_settings(llm_groq_small_model=GROQ_SMALL_MODEL, **overrides)
+
+
+async def test_rate_limited_main_model_falls_back_to_the_small_groq_model() -> None:
+    fake = fake_llm(
+        {GROQ_MAIN: [error_reply(429, headers={"retry-after": "12"})], GROQ_SMALL: [chat_reply("small answer")]},
+        two_model_settings(),
+    )
+
+    result = await complete(fake.runtime, user_request(), budget_for())
+
+    assert (result.provider, result.model, result.content) == (ProviderName.GROQ, GROQ_SMALL_MODEL, "small answer")
+    assert [sent_body(request)["model"] for request in fake.requests] == [GROQ_MAIN_MODEL, GROQ_SMALL_MODEL]
+    main, small, _ = fake.runtime.providers
+    assert main.paused_until == START_TIME + 12.0 and small.paused_until == 0.0
+    assert [(record.model, record.status) for record in fake.records] == [
+        (GROQ_MAIN_MODEL, CallStatus.RATE_LIMITED),
+        (GROQ_SMALL_MODEL, CallStatus.OK),
+    ]
+
+
+async def test_small_tier_request_starts_at_the_small_model() -> None:
+    fake = fake_llm({GROQ_SMALL: [chat_reply("triaged")]}, two_model_settings())
+
+    result = await complete(fake.runtime, user_request(tier=ModelTier.SMALL), budget_for())
+
+    assert result.model == GROQ_SMALL_MODEL
+    assert hosts(fake.requests) == [GROQ_HOST]
+
+
+async def test_small_tier_falls_back_to_the_main_model_then_openrouter() -> None:
+    fake = fake_llm(
+        {GROQ_SMALL: [error_reply(429)], GROQ_MAIN: [error_reply(429)], OPENROUTER_HOST: [chat_reply("fallback")]},
+        two_model_settings(),
+    )
+
+    result = await complete(fake.runtime, user_request(tier=ModelTier.SMALL), budget_for())
+
+    assert result.provider == ProviderName.OPENROUTER
+    assert [sent_body(request)["model"] for request in fake.requests][:2] == [GROQ_SMALL_MODEL, GROQ_MAIN_MODEL]
+
+
+async def test_unavailable_error_names_each_model() -> None:
+    fake = fake_llm(
+        {GROQ_MAIN: [error_reply(429)], GROQ_SMALL: [error_reply(429)], OPENROUTER_HOST: [error_reply(429)]},
+        two_model_settings(),
+    )
+
+    with pytest.raises(AppError) as caught:
+        await complete(fake.runtime, user_request(), budget_for())
+
+    assert caught.value.code == ErrorCode.LLM_UNAVAILABLE
+    assert [entry["model"] for entry in caught.value.details["providers"]] == [
+        GROQ_MAIN_MODEL,
+        GROQ_SMALL_MODEL,
+        "recursive/flint-v1.1:free",
+    ]

@@ -50,6 +50,8 @@ class ErrorCode(StrEnum):
     MAP_NOT_READY = "map_not_ready"
     BASELINE_NOT_READY = "baseline_not_ready"
     SCAN_NOT_READY = "scan_not_ready"
+    FINDING_NOT_FOUND = "finding_not_found"
+    REPORT_NOT_READY = "report_not_ready"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -74,6 +76,7 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.LLM_INVALID_OUTPUT: HTTPStatus.BAD_GATEWAY,
     ErrorCode.REPO_MAP_FAILED: HTTPStatus.INTERNAL_SERVER_ERROR,
     ErrorCode.RUN_NOT_FOUND: HTTPStatus.NOT_FOUND,
+    ErrorCode.FINDING_NOT_FOUND: HTTPStatus.NOT_FOUND,
     ErrorCode.INVALID_RUN_TRANSITION: HTTPStatus.CONFLICT,
     ErrorCode.DB_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
     ErrorCode.SCHEMA_OUTDATED: HTTPStatus.SERVICE_UNAVAILABLE,
@@ -83,6 +86,7 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.MAP_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.BASELINE_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.SCAN_NOT_READY: HTTPStatus.CONFLICT,
+    ErrorCode.REPORT_NOT_READY: HTTPStatus.CONFLICT,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

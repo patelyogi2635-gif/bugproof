@@ -114,16 +114,27 @@ async with transaction(engine, settings) as conn:
 - Static scan (`app/scanners`): ruff and bandit run in a second container per attempt (`<baseline name>-scan`, same labels and hardening, `--network none`, only `*.py` files, nothing installed, no repo code run). Repo config is never read: ruff `--isolated`, bandit via `python -I` with our own `--ini`. Each tool runs under an in-container `timeout -s KILL`; stdout is read with `head_bytes = scan_max_output_bytes + 1`; JSON is parsed entry by entry with strict Pydantic models, paths must stay under `/work/repo`, messages are cleaned and capped, bandit `code` snippets and `metrics` are never kept. A broken tool is a `ToolStatus`, not an error. Findings are deduplicated by fingerprint (tool, rule, path, line), ordered most severe first, capped at `scan_max_findings`, and stored as `unverified` scanner findings in the fenced completion transaction.
 - Tests: pure logic in unit tests (no Docker). Hostile behaviour in `tests/sandbox/test_hostile.py` with fixture repos in `tests/sandbox/fixtures/`; tests using `sandbox_info` are marked `docker` automatically. A new hostile fixture needs the `/opt/bugproof/SANDBOX` guard at the top of each test module, and its test must assert that no container with its run label is left. Test file names must be unique across `tests/`.
 
+## Agent (app/agent)
+- The graph is explicit: node functions in `app/agent/controller.py`, edges only in `TRANSITIONS`, `run_graph` runs them. Add a node by writing `<name>_node(ctx, state) -> state`, adding it to `NODES` and adding its rows to `TRANSITIONS`; `test_graph.py` checks every row.
+- Every LLM call goes through `ask`, which checks the stop conditions first, fits the prompt (`fit_messages`) and maps budget and invalid-output errors to a stop or a problem. Only `LLM_UNAVAILABLE` (and other infrastructure errors) propagate, so the worker retries the run.
+- Repo text, tool output and the hunter's hypotheses are wrapped with `wrap_untrusted` before any prompt. LLM output is validated JSON or a test file; the host only parses test files with `ast` and never imports or runs them.
+- Confirmation is decided by pure functions (`static_problems`, `failure_kind`, `extract_actual`, `judge_case`, `judge_repro`, `same_proof`); keep them pure and table-tested. Never confirm by matching text of the assert line: the `BUGPROOF_ACTUAL=` marker value must equal the predicted value.
+- Repro tests run through `exec_in_session` only: one exec at a time per session, full reset before and after, ctime tamper check, rebuild on taint. Never add an exec path that skips the reset.
+- Each store call (`agent_store`) is one fenced transaction with its event; write a checkpoint before work that a retry should not repeat.
+- Tests: pure logic in `tests/agent/test_checks.py`, `test_judge.py`, `test_graph.py`, `test_tools.py`; the whole graph with a scripted LLM (`tests/agent/fakes.py`, replies per `host/model`) and a scripted runner in `test_agent_flow.py`; fenced storage and endpoints in `test_agent_db.py`; the real session in `test_agent_docker.py`; real Groq in `test_agent_network.py` (`network`, needs `BUGPROOF_TEST_GROQ_API_KEY`).
+
 ## Agentic patterns used
 | Concept | Where |
 |---|---|
-| State graph | LangGraph state: repo map, findings, hypotheses, verifications, patches |
-| Plain-code nodes vs agent nodes | ingest / scan / publish are code; hunt / verify / fix are agents |
-| Tool whitelist | read_file, search_code, run_tests, write_file, scoped to the repo |
-| Structured output | Pydantic validation of every LLM answer, retry on invalid output |
-| Parallel fan-out | Send API, one verifier per hypothesis |
-| Reflection loop | fixer retries with test failure output, max 3 |
-| Human-in-the-loop | interrupt() before publish |
-| Durable runs | Postgres checkpointer |
-| Guardrails | untrusted repo content, no credentials in LLM context, token and step budgets |
-| Evals | seeded-bug benchmark with precision and recall |
+| State graph | `AgentState` + `TRANSITIONS` + named node functions (`app/agent/controller.py`) |
+| Plain-code nodes vs agent nodes | ingest / map / baseline / scan / report / publish are code; hunt / triage / verify / fix are agents |
+| Tool whitelist | read_file, search_code, get_repo_map, get_findings, get_baseline as JSON actions, read-only, scoped to the repo |
+| Structured output | Pydantic validation of every LLM answer, one repair turn on invalid output |
+| Evidence-first verification | cited file:line checked on the host, predicted actual value must appear in the failing test's output |
+| Bounded fan-out | `TaskGroup` + `Semaphore` over selected hypotheses; test runs serialized per session |
+| Model routing | small model for triage, main model for hunt and verify, fallback chain per tier |
+| Reflection loop | verifier retries once with the failure output; fixer retries with the patch problems, repro failure or suite regression, max 3 |
+| Human-in-the-loop | run status before publish (Phase 8) |
+| Durable runs | fenced Postgres checkpoints + lease-based retries resume the graph |
+| Guardrails | untrusted content tagging, secret guard, token / call / time budgets, sandbox reset + tamper check |
+| Evals | seeded-bug benchmark with precision and recall (Phase 9) |

@@ -89,7 +89,7 @@ def test_cli_missing_untrusted_file(tmp_path: Path, capsys: pytest.CaptureFixtur
 
 def test_cli_llm_error_exits_1(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("BUGPROOF_GROQ_API_KEY", GROQ_KEY)
-    use_script(monkeypatch, {GROQ_HOST: [error_reply(401)]}, [])
+    use_script(monkeypatch, {GROQ_HOST: [error_reply(401), error_reply(401)]}, [])
 
     assert cli.main(["hi"]) == 1
 

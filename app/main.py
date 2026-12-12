@@ -11,6 +11,7 @@ from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
 from app.health.routers import router as health_router
+from app.report.routers import router as report_router
 from app.repos.controller import build_github_client
 from app.repos.routers import router as repo_router
 from app.runs.routers import router as runs_router
@@ -75,4 +76,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router, prefix="/health", tags=["health"])
     app.include_router(repo_router, prefix="/repos", tags=["repos"])
     app.include_router(runs_router, prefix="/runs", tags=["runs"])
+    app.include_router(report_router, prefix="/runs", tags=["report"])
     return app

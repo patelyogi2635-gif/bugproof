@@ -4,7 +4,7 @@ import pytest
 
 from app.core.config import Settings
 from app.core.process import CappedBytes, ProcessResult
-from app.sandbox.controller import parse_junit, read_junit
+from app.sandbox.controller import clean_details, parse_junit, read_junit
 from app.sandbox.model import ReportState, TestOutcome
 
 NORMAL = b"""<?xml version="1.0" encoding="utf-8"?>
@@ -117,3 +117,30 @@ def test_huge_node_id_is_capped(settings: Settings) -> None:
     data = b'<testsuites><testcase classname="' + b"a" * 5000 + b'" name="b"/></testsuites>'
 
     assert len(parse_junit(data, settings).tests[0].nodeid) == 500
+
+
+FAILURE_WITH_TRACE = b"""<?xml version="1.0"?>
+<testsuites><testsuite name="pytest">
+<testcase classname="test_bugproof_repro" name="test_x" time="0.01">
+<failure message="AssertionError: BUGPROOF_ACTUAL=3">def test_x():
+&gt;       assert f() == 4
+E       AssertionError: BUGPROOF_ACTUAL=3</failure>
+</testcase></testsuite></testsuites>"""
+
+
+def test_details_are_kept_only_when_asked(settings: Settings) -> None:
+    plain = parse_junit(FAILURE_WITH_TRACE, settings)
+    detailed = parse_junit(FAILURE_WITH_TRACE, settings, keep_details=True)
+
+    assert plain.tests[0].details is None
+    assert detailed.tests[0].message == "AssertionError: BUGPROOF_ACTUAL=3"
+    assert detailed.tests[0].details is not None
+    assert "E       AssertionError: BUGPROOF_ACTUAL=3" in detailed.tests[0].details
+
+
+def test_details_keep_the_end_of_a_long_traceback() -> None:
+    text = "start " + "x" * 10_000 + " end"
+
+    assert clean_details(text, 600) == text[-600:]
+    assert clean_details("a\x07b\nc", 600) == "ab\nc"
+    assert clean_details("", 600) is None
