@@ -1,0 +1,6 @@
+import pytest
+from slugger.text import slugify
+
+def test_slugify_returns_untitled_on_no_alnum():
+    actual = slugify('!!!')
+    assert actual == "untitled", f"BUGPROOF_ACTUAL={actual!r}"

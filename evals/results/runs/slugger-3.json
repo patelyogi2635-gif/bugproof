@@ -1,0 +1,47 @@
+{
+  "repo": "slugger",
+  "repetition": 3,
+  "run_id": "eb12b2b7-e756-486a-83db-a7a251a3a977",
+  "status": "done",
+  "error_code": null,
+  "seeded": 2,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "slugger/text.py",
+      "line": 16,
+      "function": "slugify",
+      "stated_function": "slugify",
+      "claim": "slugify returns an empty string for input with no alphanumeric characters instead of the documented \"untitled\".",
+      "status": "fixed",
+      "fix_warnings": 1,
+      "matched_bug": "slugger-empty",
+      "repro_path": "evals/results/repro/slugger-3-1.py.txt"
+    },
+    {
+      "seq": 2,
+      "file": "slugger/text.py",
+      "line": 34,
+      "function": "truncate",
+      "stated_function": "truncate",
+      "claim": "truncate can produce a result longer than max_len because it subtracts only 2 instead of 3 before adding the ellipsis.",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "slugger-truncate",
+      "repro_path": "evals/results/repro/slugger-3-2.py.txt"
+    }
+  ],
+  "holdout": {
+    "slugger-truncate": true,
+    "slugger-empty": true
+  },
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 6,
+  "tokens": 11916,
+  "models": [
+    "groq:openai/gpt-oss-120b",
+    "groq:openai/gpt-oss-20b"
+  ],
+  "wall_s": 77.832297
+}

@@ -1,0 +1,18 @@
+{
+  "repo": "settings_merge",
+  "repetition": 2,
+  "run_id": "3b2b4b3a-1f24-41c6-ab26-d88a68c24e17",
+  "status": "done",
+  "error_code": null,
+  "seeded": 1,
+  "findings": [],
+  "holdout": {},
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 2,
+  "tokens": 5456,
+  "models": [
+    "groq:openai/gpt-oss-120b"
+  ],
+  "wall_s": 35.019683
+}

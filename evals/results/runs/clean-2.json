@@ -1,0 +1,19 @@
+{
+  "repo": "clean",
+  "repetition": 2,
+  "run_id": "dadfa79b-5e28-4376-9188-105cbd47e34a",
+  "status": "done",
+  "error_code": null,
+  "seeded": 0,
+  "findings": [],
+  "holdout": {},
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 2,
+  "tokens": 5480,
+  "models": [
+    "groq:openai/gpt-oss-120b",
+    "groq:openai/gpt-oss-20b"
+  ],
+  "wall_s": 16.806548
+}

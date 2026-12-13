@@ -49,6 +49,16 @@ Invoke-RestMethod http://localhost:8000/runs/<id>/publication
 
 The worker re-checks the allowlist and the token's push access. It then rebuilds the reviewed changes from the pinned commit, adds the repro tests under `tests/bugproof/`, and opens a **draft** PR from `bugproof/<run-id>` to the default branch. The default branch is never written. Approving again returns the same PR. `POST /runs/<id>/reject` ends the run without publishing.
 
+**Live example:** [patelyogi2635-gif/bugproof-demo#1](https://github.com/patelyogi2635-gif/bugproof-demo/pull/1) is a draft PR opened by BugProof on a throwaway repo: the report (evidence, failing test, patch), the fix and the repro test under `tests/bugproof/`.
+
+![The draft PR opened by BugProof, with the report header and summary table](docs/images/demo-pr-report.png)
+
+*The draft PR: the report header, the confirmation rule and the summary (1 bug confirmed and fixed).*
+
+![The failing repro test, its failure on the original code and the fix diff](docs/images/demo-pr-diff.png)
+
+*The proof and the fix: the repro test, its failure on the original code (the last partial chunk `[5]` is dropped), and the one-line patch.*
+
 ## How a bug gets confirmed
 
 After the baseline and the static scan, an agent graph runs in the worker:
@@ -93,13 +103,43 @@ uv run python -m evals.run --fresh           # rerun repetitions that are alread
 
 It needs Postgres, Docker, the sandbox image, the egress proxy and `BUGPROOF_GROQ_API_KEY`. Stop other workers first: the eval refuses to start while other runs are queued or running. Publishing is always off. Each finished repetition is stored in `evals/results/runs/<repo>-<n>.json`. A repetition stored as `done` is skipped on the next start, so a run stopped by Ctrl+C or by Groq's daily token limit continues where it stopped. Failed and timed-out repetitions run again. The results are written to `evals/results/results.json` (with the model names, BugProof version, git commit and date) and `evals/results/results.md` (the tables below, plus every unmatched confirmed finding with its repro test for manual review). CI runs the same harness with a scripted fake LLM (`tests/evals/test_harness.py`) and checks the benchmark itself in the sandbox (`tests/evals/test_benchmark_docker.py`); the real eval is never part of CI.
 
-**Results:** not run yet. Paste the headline table from `evals/results/results.md` here after `uv run python -m evals.run --repeat 3`.
+### Results (v0.10.0 baseline)
 
-**Known limits:**
+On a seeded-bug benchmark of 5 repos (8 bugs) plus a clean control, over 3 runs: 100% precision, 0 false confirms, 71% mean recall (62-88%), 17/17 confirmed bugs fixed with 0 regressions, all fixes passing hidden holdout tests, about 9K tokens and under a minute per repo.
 
-- The benchmark is tiny (8 bugs in 6 packages) and every run uses one model family (Groq's gpt-oss), so the numbers show that the verifier works, not how BugProof does on real projects.
-- BugProof only confirms bugs whose intended behavior is written down: a docstring, comment, type hint, existing test or docs. This is by design of the evidence rule. An undocumented bug is never confirmed, however obvious it is.
-- Matching by file and function can credit a finding that names the right function for the wrong reason. The unmatched list and labels cover the other direction.
+BugProof 0.10.0 at commit `4bf6c83`, 2026-12-13, Groq `openai/gpt-oss-120b` and `openai/gpt-oss-20b`. Each metric is pooled over all 6 repos per run, then summarized over the 3 runs:
+
+| Metric | Mean | Min | Max |
+|---|---|---|---|
+| Recall (seeded bugs confirmed) | 0.71 | 0.62 | 0.88 |
+| Precision, test-verified (raw) | 1.00 | 1.00 | 1.00 |
+| Precision, test-verified (with labels) | 1.00 | 1.00 | 1.00 |
+| Precision, LLM-only (all hypotheses) | 1.00 | 1.00 | 1.00 |
+| False confirms on the clean repo | 0.00 | 0.00 | 0.00 |
+| Fix rate (confirmed bugs with an accepted fix) | 1.00 | 1.00 | 1.00 |
+
+Over the 3 runs, the hunter proposed 19 hypotheses and the verifier confirmed 17 of them with a failing test. Per-repo detail (hypotheses, holdout, regressions, LLM calls, tokens, time) is in [evals/results/results.md](evals/results/results.md).
+
+**Honest notes:**
+
+- The benchmark has no decoy repos yet: code that looks buggy but behaves as documented. So it does not measure how many false claims the verifier filters out. LLM-only precision was also 100%: every hypothesis the hunter made pointed at a seeded bug.
+- Strictness cost recall. In 2 of the 3 runs, the verifier rejected the real `settings_merge` bug with the verdict reason `unexpected_failure`: the repro test failed, but not with the wrong value the hunter had predicted, so it did not count as proof. In the third run the hunter did not propose it at all, so that bug was never confirmed.
+- The hunter often proposes only one bug per repo. In 4 of the 9 runs on repos with 2 seeded bugs, it proposed one hypothesis and missed the other bug.
+- The benchmark is tiny (8 bugs) and uses one model family, so these numbers show that the pipeline works end to end, not real-world recall.
+- Only bugs whose intended behavior is documented (docstring, comment, type hint, existing test or docs) can be confirmed. This follows from the evidence rule.
+- Matching by file and function can credit a finding that names the right function for the wrong reason.
+
+**Reproduce** (Postgres, Docker Desktop and `BUGPROOF_GROQ_API_KEY` in `.env`; stop any other worker first):
+
+```powershell
+docker compose up -d postgres egress-proxy
+docker build -t bugproof-sandbox:2 docker/sandbox
+uv run alembic upgrade head
+uv run python -m evals.run --repeat 3 --fresh
+Get-Content evals/results/results.md
+```
+
+`--fresh` reruns repetitions that are already stored. Without it, the command resumes and only runs the missing ones. A full `--repeat 3` uses about 160K Groq tokens. If Groq's daily limit stops it, run the same command again the next day, without `--fresh`. LLM output varies, so expect numbers near these, not identical.
 
 ## Tests
 

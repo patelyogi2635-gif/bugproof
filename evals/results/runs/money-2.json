@@ -1,0 +1,47 @@
+{
+  "repo": "money",
+  "repetition": 2,
+  "run_id": "08f9b965-5791-45b5-bc8b-39874170f38a",
+  "status": "done",
+  "error_code": null,
+  "seeded": 2,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "money/rounding.py",
+      "line": 14,
+      "function": "round_to_step",
+      "stated_function": "round_to_step",
+      "claim": "round_to_step rounds down when the remainder is exactly half the step, contrary to its docstring which says it should round up.",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "money-round",
+      "repro_path": "evals/results/repro/money-2-1.py.txt"
+    },
+    {
+      "seq": 2,
+      "file": "money/percent.py",
+      "line": 29,
+      "function": "discount_percent",
+      "stated_function": "discount_percent",
+      "claim": "discount_percent computes the wrong percentage; it uses the original price as the part instead of the discount amount.",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "money-discount",
+      "repro_path": "evals/results/repro/money-2-2.py.txt"
+    }
+  ],
+  "holdout": {
+    "money-discount": true,
+    "money-round": true
+  },
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 10,
+  "tokens": 19611,
+  "models": [
+    "groq:openai/gpt-oss-120b",
+    "groq:openai/gpt-oss-20b"
+  ],
+  "wall_s": 132.153459
+}

@@ -1,0 +1,8 @@
+import pytest
+from slugger.text import truncate
+
+def test_truncate_exceeds_max_len():
+    # When max_len is 8, the function should return a string of length <= 8.
+    # The buggy implementation returns a string of length 9 ("hello ...").
+    result = truncate('hello world', 8)
+    assert result == 'hello...', f"BUGPROOF_ACTUAL={result!r}"

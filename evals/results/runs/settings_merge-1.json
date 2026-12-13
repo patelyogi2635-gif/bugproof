@@ -1,0 +1,31 @@
+{
+  "repo": "settings_merge",
+  "repetition": 1,
+  "run_id": "15232cb7-df67-4fcd-9989-32766d6196a8",
+  "status": "done",
+  "error_code": null,
+  "seeded": 1,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "settings_merge/merge.py",
+      "line": 1,
+      "function": "merge_settings",
+      "stated_function": "merge_settings",
+      "claim": "The default value of keep_none in merge_settings should be False, but is set to True, causing None values in override to be copied by default contrary to the docstring.",
+      "status": "rejected",
+      "fix_warnings": 0,
+      "matched_bug": "settings-merge-default",
+      "repro_path": null
+    }
+  ],
+  "holdout": {},
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 4,
+  "tokens": 8906,
+  "models": [
+    "groq:openai/gpt-oss-120b"
+  ],
+  "wall_s": 62.772617
+}
