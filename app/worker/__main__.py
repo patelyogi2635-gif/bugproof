@@ -11,10 +11,12 @@ from app.core.errors import AppError
 from app.core.logging import setup_logging
 from app.llm.controller import build_llm_runtime, close_llm_runtime
 from app.llm.repository import make_db_recorder
+from app.publish.controller import build_publish_client
 from app.sandbox.controller import check_sandbox_ready
 from app.worker.controller import (
     build_worker_id,
     make_agent,
+    make_publisher,
     make_sandbox,
     make_scanner,
     run_pipeline,
@@ -93,6 +95,7 @@ async def serve(settings: Settings) -> int:
     await asyncio.to_thread(settings.workspace_root.mkdir, parents=True, exist_ok=True)
     engine = build_engine(settings)
     runtime = build_llm_runtime(settings, recorder=make_db_recorder(engine, settings))
+    publish_client = build_publish_client(settings)
     worker_id = build_worker_id()
     logger.info(
         "worker_started",
@@ -108,17 +111,33 @@ async def serve(settings: Settings) -> int:
             "sandbox_pythons": list(info.pythons),
             "agent_enabled": settings.agent_enabled,
             "llm_models": [f"{state.config.name.value}:{state.config.model}" for state in runtime.providers],
+            "publish_enabled": settings.publish_enabled,
+            "publish_token_configured": publish_client is not None,
+            "publish_allowed_repos": len(settings.publish_allowed_repos),
         },
     )
+    if settings.publish_enabled and publish_client is None:
+        logger.warning("publish_token_missing", extra={"hint": "set BUGPROOF_PUBLISH_GITHUB_TOKEN"})
     pipeline = partial(run_pipeline, sandbox=make_sandbox(info), scanner=make_scanner(info), agent=make_agent(runtime))
     try:
         await run_worker(
-            engine, settings, stop, pipeline, worker_id=worker_id, container_sweeper=sweep_sandbox_containers
+            engine,
+            settings,
+            stop,
+            pipeline,
+            worker_id=worker_id,
+            container_sweeper=sweep_sandbox_containers,
+            publisher=make_publisher(publish_client),
         )
     finally:
         await close_llm_runtime(runtime)
+        if publish_client is not None:
+            await publish_client.aclose()
         await engine.dispose()
-        logger.info("worker_stopped", extra={"worker_id": worker_id, "db_engine_disposed": True})
+        logger.info(
+            "worker_stopped",
+            extra={"worker_id": worker_id, "db_engine_disposed": True, "publish_client_closed": True},
+        )
     return EXIT_OK
 
 
@@ -130,7 +149,7 @@ def main() -> int:
         forced stop.
     """
     settings = Settings()
-    setup_logging(settings.log_level)
+    setup_logging(settings)
     if settings.database_url is None:
         logger.error("database_not_configured", extra={"hint": "set BUGPROOF_DATABASE_URL"})
         return EXIT_CONFIG

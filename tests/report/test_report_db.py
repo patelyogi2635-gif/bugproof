@@ -71,7 +71,7 @@ async def test_the_report_of_a_done_run_as_json(api: AsyncClient, db_engine: Asy
     assert body["rejected"][0]["reason"] == "unexpected_failure"
     assert all(item["source"] == "scanner" for item in body["unverified"])
     assert body["baseline"]["passed"] == 2 and body["agent"]["fixed"] == 1
-    assert (body["commit_sha"], body["bugproof_version"]) == (run.commit_sha, "0.8.0")
+    assert (body["commit_sha"], body["bugproof_version"]) == (run.commit_sha, "0.9.0")
 
 
 async def test_the_report_as_markdown(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:

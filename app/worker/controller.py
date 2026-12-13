@@ -12,7 +12,8 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncEngine
+import httpx
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.agent.controller import resume_state, run_agent_phase, summarize
 from app.agent.model import (
@@ -39,11 +40,22 @@ from app.core.http import jittered_backoff
 from app.core.logging import run_id_var
 from app.llm.model import LLMRuntime
 from app.llm.repository import count_answered_calls, load_run_budget
+from app.publish.controller import Saver, completion_status, publish_run
+from app.publish.model import PublicationRecord, PublicationStatus, PublishResult
+from app.publish.repository import (
+    claim_next_publication,
+    count_fixed,
+    extend_publication_lease,
+    finish_publication,
+    lock_expired_publications,
+    requeue_publication,
+    save_publication_progress,
+)
 from app.repomap.controller import dump_repo_map, map_config_hash, map_repo
 from app.repomap.model import REPO_MAP_SCHEMA_VERSION, RepoMap
 from app.repomap.repository import get_cached_map, store_map
 from app.repos.controller import checkout_commit, remove_workspace
-from app.runs.model import TERMINAL_STATUSES, EventType, RunRecord, RunStatus
+from app.runs.model import SETTLED_STATUSES, EventType, RunRecord, RunStatus
 from app.runs.repository import (
     append_event,
     claim_next_run,
@@ -55,6 +67,7 @@ from app.runs.repository import (
     lock_expired_runs,
     requeue_run,
     store_scan,
+    transition_status,
 )
 from app.sandbox.controller import (
     exec_in_session,
@@ -109,6 +122,8 @@ AgentStep = Callable[
     [RunRecord, Path, AsyncEngine, Settings, SandboxSession, RepoMap, ScanReport], Awaitable[AgentSummary]
 ]
 ContainerSweeper = Callable[[AsyncEngine, Settings], Awaitable[int]]
+Publisher = Callable[[AsyncEngine, PublicationRecord, Settings, Saver], Awaitable[PublishResult]]
+PUBLISHING_ONLY = frozenset({RunStatus.PUBLISHING})
 
 
 def build_worker_id() -> str:
@@ -793,7 +808,8 @@ async def finish_job(
     """Write the attempt's outcome and its events in one fenced transaction.
 
     The baseline, the scan and the agent's work were already stored by fenced checkpoints during the run; completion
-    adds the map key, ``map_ready`` and the final status.
+    adds the map key, ``map_ready`` and the final status: ``awaiting_approval`` when there are accepted fixes it could
+    publish (``completion_status``), else ``done``.
 
     Args:
         engine: Shared engine.
@@ -810,8 +826,10 @@ async def finish_job(
     """
     async with transaction(engine, settings) as conn:
         if outcome.kind == OutcomeKind.COMPLETE and result is not None:
+            fixed = await count_fixed(conn, run.id)
+            status = completion_status(fixed, run.repo_full_name, settings)
             record = await complete_run(
-                conn, run.id, run.lease_token, result.map_schema_version, result.map_config_hash
+                conn, run.id, run.lease_token, result.map_schema_version, result.map_config_hash, status
             )
             if record is not None:
                 await append_event(
@@ -820,7 +838,8 @@ async def finish_job(
                     EventType.MAP_READY,
                     {"schema_version": result.map_schema_version, "cached": result.map_cached},
                 )
-                await append_event(conn, run.id, EventType.STATUS_CHANGED, {"status": RunStatus.DONE.value})
+                data = {"status": status.value} | ({"fixes": fixed} if status == RunStatus.AWAITING_APPROVAL else {})
+                await append_event(conn, run.id, EventType.STATUS_CHANGED, data)
             return record
         if outcome.kind == OutcomeKind.RETRY:
             record = await requeue_run(conn, run.id, run.lease_token, outcome.delay_s, count_attempt=True)
@@ -1081,7 +1100,8 @@ def plan_cleanup(
     """Choose which workspace folders to delete.
 
     Rules (``ttl`` = ``workspace_ttl_s``): a folder whose run no longer exists goes when it is older than ``ttl``;
-    a finished (done or failed) run's whole folder goes ``ttl`` after the run finished; for a queued or running run
+    a run whose analysis ended (done, failed or any approval or publish state) loses its whole folder ``ttl`` after
+    it finished (publishing never reads the checkout); for a queued or running run
     only old attempt folders go, never the attempt a running run is using now. Waiting ``ttl`` also covers any
     thread from a cancelled attempt that may still be finishing.
 
@@ -1102,7 +1122,7 @@ def plan_cleanup(
             if now - folder.modified_at > ttl:
                 doomed.append(folder.path)
             continue
-        if run.status in TERMINAL_STATUSES:
+        if run.status in SETTLED_STATUSES:
             if now - (run.finished_at or run.updated_at) > ttl:
                 doomed.append(folder.path)
             continue
@@ -1216,6 +1236,326 @@ async def sweep_sandbox_containers(engine: AsyncEngine, settings: Settings) -> i
     return removed
 
 
+def make_publisher(client: httpx.AsyncClient | None) -> Publisher:
+    """Build the real publish step around the worker's publish client.
+
+    Args:
+        client: GitHub client with the publish token, or None when no token is configured (every job then fails
+            with ``publish_no_access``).
+
+    Returns:
+        Async function that publishes one claimed publication.
+    """
+
+    async def publisher(
+        engine: AsyncEngine, publication: PublicationRecord, settings: Settings, save: Saver
+    ) -> PublishResult:
+        return await publish_run(engine, client, publication, settings, save)
+
+    return publisher
+
+
+def make_publication_renewer(engine: AsyncEngine, publication: PublicationRecord, settings: Settings) -> Renewer:
+    """Build the heartbeat of one claimed publication.
+
+    Args:
+        engine: Shared engine.
+        publication: Claimed publication.
+        settings: Application settings.
+
+    Returns:
+        Async function that extends the lease and returns False when it is no longer ours.
+    """
+
+    async def renew() -> bool:
+        async with transaction(engine, settings) as conn:
+            return await extend_publication_lease(
+                conn, publication.run_id, publication.lease_token, settings.worker_lease_s
+            )
+
+    return renew
+
+
+def make_publication_saver(engine: AsyncEngine, publication: PublicationRecord, settings: Settings) -> Saver:
+    """Build the fenced checkpoint writer of one claimed publication.
+
+    Args:
+        engine: Shared engine.
+        publication: Claimed publication.
+        settings: Application settings.
+
+    Returns:
+        Async function that stores progress columns and raises LEASE_LOST when the lease moved on.
+    """
+
+    async def save(values: dict) -> None:
+        async with transaction(engine, settings) as conn:
+            if not await save_publication_progress(conn, publication.run_id, publication.lease_token, values):
+                raise AppError(ErrorCode.LEASE_LOST, "Publication lease lost", {"run_id": str(publication.run_id)})
+
+    return save
+
+
+async def run_publication_attempt(
+    publisher: Publisher, engine: AsyncEngine, publication: PublicationRecord, settings: Settings
+) -> PublishResult:
+    """Run the publish step under ``publish_job_timeout_s``.
+
+    Args:
+        publisher: Publish step.
+        engine: Shared engine.
+        publication: Claimed publication.
+        settings: Application settings.
+
+    Returns:
+        Where the change landed.
+
+    Raises:
+        AppError: RUN_TIMEOUT when the job takes too long; anything the publisher raises.
+    """
+    scope = asyncio.timeout(settings.publish_job_timeout_s)
+    try:
+        async with scope:
+            return await publisher(engine, publication, settings, make_publication_saver(engine, publication, settings))
+    except TimeoutError as exc:
+        if not scope.expired():
+            raise
+        raise AppError(
+            ErrorCode.RUN_TIMEOUT,
+            f"Publishing took longer than {settings.publish_job_timeout_s:g}s",
+            {"timeout_s": settings.publish_job_timeout_s},
+        ) from exc
+
+
+async def fail_publication_run(
+    conn: AsyncConnection, publication: PublicationRecord, error_code: str, error_message: str
+) -> None:
+    """Move a publication's run to ``publish_failed`` with its events, in the caller's transaction.
+
+    Args:
+        conn: Connection inside an open transaction.
+        publication: The failed publication.
+        error_code: Error code.
+        error_message: Client-safe message.
+    """
+    run_id = publication.run_id
+    await transition_status(conn, run_id, RunStatus.PUBLISH_FAILED, PUBLISHING_ONLY, error_code, error_message)
+    await append_event(conn, run_id, EventType.PUBLISH_FAILED, {"error_code": error_code})
+    await append_event(
+        conn, run_id, EventType.STATUS_CHANGED, {"status": RunStatus.PUBLISH_FAILED.value, "error_code": error_code}
+    )
+
+
+async def finish_publication_job(
+    engine: AsyncEngine,
+    publication: PublicationRecord,
+    settings: Settings,
+    outcome: JobOutcome,
+    result: PublishResult | None,
+) -> PublicationRecord | None:
+    """Write a publish attempt's outcome, the run's status and their events in one fenced transaction.
+
+    Args:
+        engine: Shared engine.
+        publication: Claimed publication.
+        settings: Application settings.
+        outcome: What to do with the job.
+        result: Publish result, required for COMPLETE.
+
+    Returns:
+        The updated publication, or None when the lease was lost (nothing is written then).
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    run_id, token = publication.run_id, publication.lease_token
+    async with transaction(engine, settings) as conn:
+        if outcome.kind == OutcomeKind.COMPLETE and result is not None:
+            progress = result.model_dump(include={"base_branch", "commit_sha", "pr_number", "pr_url"})
+            if not await save_publication_progress(conn, run_id, token, progress):
+                return None
+            record = await finish_publication(conn, run_id, token, PublicationStatus.DONE)
+            await transition_status(conn, run_id, RunStatus.PUBLISHED, PUBLISHING_ONLY)
+            await append_event(
+                conn,
+                run_id,
+                EventType.PUBLISHED,
+                {
+                    "pr_number": result.pr_number,
+                    "pr_url": result.pr_url,
+                    "commit_sha": result.commit_sha,
+                    "reused_pr": result.reused_pr,
+                },
+            )
+            await append_event(conn, run_id, EventType.STATUS_CHANGED, {"status": RunStatus.PUBLISHED.value})
+            return record
+        if outcome.kind == OutcomeKind.RETRY:
+            record = await requeue_publication(conn, run_id, token, outcome.delay_s, count_attempt=True)
+            if record is not None:
+                await append_event(
+                    conn,
+                    run_id,
+                    EventType.RETRY_SCHEDULED,
+                    {
+                        "job": "publish",
+                        "attempt": publication.attempts,
+                        "delay_s": round(outcome.delay_s, 1),
+                        "error_code": outcome.error_code,
+                    },
+                )
+            return record
+        code = outcome.error_code or ErrorCode.INTERNAL_ERROR.value
+        message = outcome.error_message or INTERNAL_ERROR_MESSAGE
+        record = await finish_publication(conn, run_id, token, PublicationStatus.FAILED, code, message)
+        if record is not None:
+            await fail_publication_run(conn, publication, code, message)
+        return record
+
+
+async def execute_publication(
+    engine: AsyncEngine,
+    publication: PublicationRecord,
+    settings: Settings,
+    publisher: Publisher,
+    abort: asyncio.Event,
+    claimed_at: float,
+) -> OutcomeKind | LeaseEnd | None:
+    """Run one claimed publish attempt while keeping its lease alive (the same race as ``execute_job``).
+
+    Args:
+        engine: Shared engine.
+        publication: Claimed publication.
+        settings: Application settings.
+        publisher: Publish step.
+        abort: Set when the shutdown grace period is over.
+        claimed_at: ``time.monotonic()`` taken just before the claim.
+
+    Returns:
+        The outcome written, the reason the lease ended, or None when nothing could be written.
+    """
+    run_id_var.set(str(publication.run_id))
+    logger.info("publish_job_started", extra={"attempt": publication.attempts, "repo": publication.repo_full_name})
+    work = asyncio.create_task(run_publication_attempt(publisher, engine, publication, settings))
+    renewer = make_publication_renewer(engine, publication, settings)
+    lease = asyncio.create_task(keep_lease(renewer, settings, claimed_at))
+    aborted = asyncio.create_task(abort.wait())
+    await asyncio.wait({work, lease, aborted}, return_when=asyncio.FIRST_COMPLETED)
+    if work.done():
+        lease.cancel()
+        aborted.cancel()
+        await asyncio.gather(lease, aborted, return_exceptions=True)
+        error = work.exception()
+        if error is not None and not isinstance(error, AppError):
+            logger.error("publish_job_crashed", exc_info=error)
+        if isinstance(error, AppError) and error.code == ErrorCode.LEASE_LOST:
+            logger.warning("lease_lost")
+            return None
+        outcome = decide_outcome(error, publication.attempts, settings)
+        try:
+            record = await finish_publication_job(
+                engine, publication, settings, outcome, None if error else work.result()
+            )
+        except AppError as exc:
+            logger.warning("publish_finish_failed", extra={"code": exc.code.value, "outcome": outcome.kind.value})
+            return None
+        if record is None:
+            logger.warning("lease_lost_at_finish", extra={"outcome": outcome.kind.value})
+            return None
+        logger.info(
+            "publish_job_finished",
+            extra={"outcome": outcome.kind.value, "error_code": outcome.error_code, "attempt": publication.attempts},
+        )
+        return outcome.kind
+    work.cancel()
+    await asyncio.gather(work, return_exceptions=True)
+    if lease.done():
+        aborted.cancel()
+        if lease.exception() is not None:
+            logger.error("lease_keeper_crashed", exc_info=lease.exception())
+            return LeaseEnd.SELF_FENCED
+        return lease.result()
+    lease.cancel()
+    await asyncio.gather(lease, return_exceptions=True)
+    try:
+        async with transaction(engine, settings) as conn:
+            released = await requeue_publication(conn, publication.run_id, publication.lease_token, 0, False)
+    except AppError as exc:
+        logger.warning("publish_release_failed", extra={"code": exc.code.value})
+        return None
+    logger.info("publish_job_released", extra={"released": released is not None})
+    return None
+
+
+async def claim_publication(engine: AsyncEngine, settings: Settings, worker_id: str) -> PublicationRecord | None:
+    """Claim the next due publish job and record ``publish_started`` on its run, in one transaction.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+        worker_id: This worker's name.
+
+    Returns:
+        The claimed publication, or None when none is due.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        publication = await claim_next_publication(conn, worker_id, settings.worker_lease_s)
+        if publication is not None:
+            await append_event(conn, publication.run_id, EventType.PUBLISH_STARTED, {"attempt": publication.attempts})
+        return publication
+
+
+async def sweep_expired_publications(engine: AsyncEngine, settings: Settings) -> int:
+    """Recover publish jobs whose worker stopped renewing: requeue them, or fail them (and their run) when out of
+    attempts.
+
+    Args:
+        engine: Shared engine.
+        settings: Application settings.
+
+    Returns:
+        Number of publications recovered.
+
+    Raises:
+        AppError: DB_UNAVAILABLE.
+    """
+    async with transaction(engine, settings) as conn:
+        expired = await lock_expired_publications(conn, settings.worker_sweep_batch)
+        for publication in expired:
+            await append_event(
+                conn, publication.run_id, EventType.LEASE_EXPIRED, {"job": "publish", "attempt": publication.attempts}
+            )
+            if publication.attempts < settings.worker_max_attempts:
+                delay = retry_delay(publication.attempts, None, settings)
+                await requeue_publication(conn, publication.run_id, publication.lease_token, delay, count_attempt=True)
+                await append_event(
+                    conn,
+                    publication.run_id,
+                    EventType.RETRY_SCHEDULED,
+                    {
+                        "job": "publish",
+                        "attempt": publication.attempts,
+                        "delay_s": round(delay, 1),
+                        "error_code": ErrorCode.WORKER_LOST.value,
+                    },
+                )
+            else:
+                await finish_publication(
+                    conn,
+                    publication.run_id,
+                    publication.lease_token,
+                    PublicationStatus.FAILED,
+                    ErrorCode.WORKER_LOST.value,
+                    WORKER_LOST_MESSAGE,
+                )
+                await fail_publication_run(conn, publication, ErrorCode.WORKER_LOST.value, WORKER_LOST_MESSAGE)
+    if expired:
+        logger.warning("publish_leases_recovered", extra={"count": len(expired)})
+    return len(expired)
+
+
 async def wait_for_wakeup(stop: asyncio.Event, jobs: set[asyncio.Task], wait_s: float) -> None:
     """Sleep until the timeout, a stop request or a finished job (a free slot), whichever comes first.
 
@@ -1239,9 +1579,10 @@ async def run_worker(
     pipeline: Pipeline,
     worker_id: str | None = None,
     container_sweeper: ContainerSweeper | None = None,
+    publisher: Publisher | None = None,
 ) -> None:
-    """Main worker loop: claim due runs up to ``worker_max_jobs``, sweep expired leases and leftover sandbox
-    containers, shut down gracefully.
+    """Main worker loop: claim due publish jobs and runs up to ``worker_max_jobs`` (publish jobs first: they are
+    short and a human is waiting), sweep expired leases and leftover sandbox containers, shut down gracefully.
 
     On ``stop``: no more claims; running jobs get ``worker_shutdown_grace_s`` to finish; the rest are cancelled and
     released back to the queue without using up an attempt.
@@ -1254,6 +1595,7 @@ async def run_worker(
         worker_id: Name for leases and logs; generated when omitted.
         container_sweeper: Removes orphaned sandbox containers every ``sandbox_sweep_interval_s``
             (``sweep_sandbox_containers``); None turns it off, for tests without Docker.
+        publisher: Publish step (``make_publisher(client)``); None never claims publish jobs.
     """
     worker_id = worker_id or build_worker_id()
     jobs: set[asyncio.Task] = set()
@@ -1266,6 +1608,7 @@ async def run_worker(
             next_sweep = time.monotonic() + settings.worker_sweep_interval_s
             try:
                 await sweep_expired(engine, settings)
+                await sweep_expired_publications(engine, settings)
             except AppError as exc:
                 logger.warning("sweep_failed", extra={"code": exc.code.value})
         if time.monotonic() >= next_cleanup:
@@ -1283,14 +1626,25 @@ async def run_worker(
                     "container_sweep_failed", extra={"code": exc.code.value, "reason": exc.details.get("reason")}
                 )
         claimed = None
+        claimed_publication = None
         if len(jobs) < settings.worker_max_jobs:
             claimed_at = time.monotonic()
             try:
-                claimed = await claim_one(engine, settings, worker_id)
+                if publisher is not None:
+                    claimed_publication = await claim_publication(engine, settings, worker_id)
+                if claimed_publication is None:
+                    claimed = await claim_one(engine, settings, worker_id)
             except AppError as exc:
                 logger.warning("claim_failed", extra={"code": exc.code.value, "reason": exc.details.get("reason")})
                 await wait_for_wakeup(stop, set(), settings.worker_db_error_backoff_s)
                 continue
+        if claimed_publication is not None and publisher is not None:
+            job = asyncio.create_task(
+                execute_publication(engine, claimed_publication, settings, publisher, abort, claimed_at)
+            )
+            jobs.add(job)
+            job.add_done_callback(jobs.discard)
+            continue
         if claimed is not None:
             job = asyncio.create_task(execute_job(engine, claimed, settings, pipeline, abort, claimed_at))
             jobs.add(job)

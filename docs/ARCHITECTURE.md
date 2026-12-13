@@ -12,8 +12,8 @@
 | 6 | Verifier | agent | Writes a minimal pytest per hypothesis and runs it against the original code in the still-open baseline container (full reset and tamper check around each run); confirmed only when it fails twice showing the predicted actual value, otherwise rejected with a reason. Bounded parallel LLM work, serialized test runs |
 | 7 | Fixer | agent | Patches confirmed bugs one after another with search/replace edits that the host checks and applies (`difflib` diff); accepted only when the repro test (and earlier fixed repros) pass and the full suite has no new failures, with every baseline-passed test still passing; max 3 tries with the failure fed back; patches that detect the test run are refused, patches that may special-case the test input are flagged |
 | 7b | Report | code | Built on request from the stored findings: confirmed and fixed (evidence, failing test, failure, patch next to each bug), confirmed not fixed, rejected, unverified suggestions; JSON or escaped Markdown (`GET /runs/{id}/report`) |
-| 8 | Human approval | code | A run status in Postgres (Phase 8); publishing waits for approve or reject |
-| 9 | Publish | code | Branch `bugproof/<run-id>`, commit fixes + repro tests, push, open a draft PR with the report as the body |
+| 8 | Human approval | code | A run with accepted fixes, publishing on and its repo allowlisted ends `awaiting_approval`; `POST /runs/{id}/approve` or `/reject` with the `X-BugProof-Approval-Token` header (decision 144) |
+| 9 | Publish | code | A publish job on its own Postgres queue (`publications`, same lease pattern). The worker replays the stored edits on the pinned commit's files (each diff must equal the reviewed one), adds one repro test per fix under `tests/bugproof/`, and writes through the GitHub Git Data API (blobs, tree, commit, `bugproof/<run-id>` ref, draft PR with the escaped report as body). Writes are paced; every step is safe to repeat (decisions 141-152) |
 
 ## Agent graph
 
@@ -38,15 +38,17 @@ flowchart LR
 - Worker: `python -m app.worker`, claims runs from a Postgres queue (`FOR UPDATE SKIP LOCKED`, leases, heartbeat, fencing, sweeper) and executes them; never runs repo code itself.
 - Sandbox (`app/sandbox`): one hardened Docker container per run attempt, driven through the docker CLI (decisions 65-77). Read-only root, all capabilities dropped, no-new-privileges, non-root, CPU / memory / pids / file / output limits, size-capped tmpfs only, no host mounts or host env (the repo goes in as a tar stream). Dependencies install through an allowlisting egress proxy (PyPI only) on an internal network; then the network is removed and leftover processes are killed before tests run. Hard timeouts; the container is always removed, and a label sweeper removes orphans.
 - Orchestration (`app/agent`): plain async node functions plus one transition table (decision 114), see the graph below. Checkpoints are fenced writes in Postgres; a retried attempt resumes from them.
-- Agent tools (whitelist, read-only, all scoped to the repo folder): read_file, search_code (literal), get_repo_map, get_findings, get_baseline, called as JSON actions (decision 115). No shell, git, network, docker or write tool. Test code and patches written by the LLM run only in the sandbox session; the host only parses them with `ast` and applies patch text with string operations (decision 129).
-- Report (`app/report`): built on request from Postgres for a `done` run, as JSON or Markdown that is safe to use as a pull request body (decision 136).
+- Agent tools (whitelist, read-only, all scoped to the repo folder): read_file, search_code (literal), get_repo_map, get_findings, get_baseline, called with native tool calling on models that support it (Groq) and as JSON actions on the others (decisions 115, 153); each step answers through its own answer tool. No shell, git, network, docker or write tool. Test code and patches written by the LLM run only in the sandbox session; the host only parses them with `ast` and applies patch text with string operations (decision 129).
+- Report (`app/report`): built on request from Postgres once the analysis finished (`done` or any approval or publish state), as JSON or Markdown that is safe to use as a pull request body (decision 136).
+- Publish (`app/publish`): approve/reject endpoints, the `publications` queue, and the publish job. It only uses its own httpx client with the publish token, created in the worker. No git binary, clone or subprocess is involved, and the token never leaves the `Authorization` header (decisions 141-152).
 - Static scan (`app/scanners`): ruff + bandit in a second hardened container per attempt with no network and only the repo's `.py` files; their JSON is treated as hostile input (decisions 93-100).
-- Storage: Postgres (runs, which are also the job queue; findings with their `finding_evidence` and `finding_fixes`; events; repo map cache; test baselines; `llm_calls`; the agent summary on the run).
+- Storage: Postgres (runs, which are also the job queue; `publications`, the publish job queue; findings with their `finding_evidence` and `finding_fixes`; events; repo map cache; test baselines; `llm_calls`; the agent summary on the run).
 - Observability: structured logs with run_id; Langfuse for LLM traces and cost.
 
 ## Security design
 - Repo content is data, never instructions. Prompts wrap file contents clearly as untrusted input.
-- The LLM never sees credentials. Publishing is plain code after approval.
+- The LLM never sees credentials. Publishing is plain code after approval. The publish token lives only in the worker's publish client header, is part of the LLM outgoing secret guard, and is redacted from GitHub error text. Settings validation errors never echo input values.
+- Publishing is off by default. When it is on, it only goes to allowlisted repos, only after a check that the token can push, never to the default branch, and only as draft PRs. Approve/reject need a shared approval token (compared in constant time) until real auth in Phase 10.
 - Sandbox limits as above; the API and worker hosts never execute repo code.
 - Token and step budgets per run stop runaway agents.
 
@@ -56,7 +58,7 @@ flowchart LR
 |---|---|---|
 | Orchestration | Plain async node functions + transition table (decision 114) | LangGraph (dependency, CVE and psycopg cost), PydanticAI |
 | LLM routing | Own thin httpx client for OpenAI-compatible `/chat/completions` (decision 103) | LiteLLM, provider SDKs |
-| Models | Groq free (gpt-oss-120b, gpt-oss-20b for cheap steps), OpenRouter `:free` with `data_collection: deny` (decisions 104, 112, 120) | Other free tiers that do not train on data; Gemini free tier excluded (trains on prompts) |
+| Models | Groq free (gpt-oss-120b, gpt-oss-20b for cheap steps), OpenRouter `:free` with `data_collection: deny`, small steps only by default (decisions 104, 112, 120, 154) | Other free tiers that do not train on data; Gemini free tier excluded (trains on prompts) |
 | API | FastAPI + SSE | — |
 | Queue | Postgres `SKIP LOCKED` queue on the runs table (decision 50) | ARQ (maintenance-only), SAQ, Dramatiq, Celery, Procrastinate |
 | Database | PostgreSQL | MongoDB |

@@ -19,7 +19,7 @@ from app.report.model import (
     RunReport,
 )
 from app.report.repository import load_report_rows
-from app.runs.model import FindingSource, FindingStatus, RunRecord, RunStatus
+from app.runs.model import REPORT_STATUSES, FindingSource, FindingStatus, RunRecord
 from app.runs.repository import get_run
 from app.sandbox.model import StoredBaseline
 from app.sandbox.repository import get_baseline
@@ -539,14 +539,14 @@ async def get_run_report(engine: AsyncEngine, run_id: UUID, settings: Settings) 
         The report.
 
     Raises:
-        AppError: RUN_NOT_FOUND; REPORT_NOT_READY (409) until the run is ``done`` (also for a failed run, which has
-            no report).
+        AppError: RUN_NOT_FOUND; REPORT_NOT_READY (409) until the analysis finished (``done``, or any approval or
+            publish state); a failed run has no report.
     """
     async with transaction(engine, settings) as conn:
         run = await get_run(conn, run_id)
         if run is None:
             raise AppError(ErrorCode.RUN_NOT_FOUND, "Run not found", {"run_id": str(run_id)})
-        if run.status != RunStatus.DONE:
+        if run.status not in REPORT_STATUSES:
             raise AppError(
                 ErrorCode.REPORT_NOT_READY,
                 "The report is ready when the run is done",

@@ -15,6 +15,11 @@ class RunStatus(StrEnum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+    AWAITING_APPROVAL = "awaiting_approval"
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    PUBLISH_FAILED = "publish_failed"
+    REJECTED = "rejected"
 
 
 class FindingStatus(StrEnum):
@@ -43,16 +48,29 @@ class EventType(StrEnum):
     FINDING_VERIFIED = "finding_verified"
     FINDING_FIXED = "finding_fixed"
     AGENT_FINISHED = "agent_finished"
+    PUBLISH_STARTED = "publish_started"
+    PUBLISHED = "published"
+    PUBLISH_FAILED = "publish_failed"
 
 
 ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     RunStatus.QUEUED: frozenset({RunStatus.RUNNING, RunStatus.FAILED}),
-    RunStatus.RUNNING: frozenset({RunStatus.QUEUED, RunStatus.DONE, RunStatus.FAILED}),
+    RunStatus.RUNNING: frozenset({RunStatus.QUEUED, RunStatus.DONE, RunStatus.FAILED, RunStatus.AWAITING_APPROVAL}),
     RunStatus.DONE: frozenset(),
     RunStatus.FAILED: frozenset(),
+    RunStatus.AWAITING_APPROVAL: frozenset({RunStatus.PUBLISHING, RunStatus.REJECTED}),
+    RunStatus.PUBLISHING: frozenset({RunStatus.PUBLISHED, RunStatus.PUBLISH_FAILED}),
+    RunStatus.PUBLISHED: frozenset(),
+    RunStatus.PUBLISH_FAILED: frozenset({RunStatus.PUBLISHING, RunStatus.REJECTED}),
+    RunStatus.REJECTED: frozenset(),
 }
-TERMINAL_STATUSES: frozenset[RunStatus] = frozenset({RunStatus.DONE, RunStatus.FAILED})
-REUSABLE_STATUSES: frozenset[RunStatus] = frozenset({RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.DONE})
+TERMINAL_STATUSES: frozenset[RunStatus] = frozenset(
+    {RunStatus.DONE, RunStatus.FAILED, RunStatus.PUBLISHED, RunStatus.REJECTED}
+)
+SETTLED_STATUSES: frozenset[RunStatus] = TERMINAL_STATUSES | {RunStatus.AWAITING_APPROVAL, RunStatus.PUBLISH_FAILED}
+REUSABLE_STATUSES: frozenset[RunStatus] = frozenset(RunStatus) - {RunStatus.FAILED}
+REPORT_STATUSES: frozenset[RunStatus] = SETTLED_STATUSES - {RunStatus.FAILED} | {RunStatus.PUBLISHING}
+APPROVABLE_STATUSES: frozenset[RunStatus] = frozenset({RunStatus.AWAITING_APPROVAL, RunStatus.PUBLISH_FAILED})
 
 
 class RunRecord(BaseModel):
