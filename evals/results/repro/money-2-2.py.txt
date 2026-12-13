@@ -1,0 +1,7 @@
+import pytest
+from money.percent import discount_percent
+
+def test_discount_percent_wrong_computation():
+    # According to the docstring, a price of 200 reduced to 150 should be a 25% discount.
+    actual = discount_percent(200, 150)
+    assert actual == 25.0, f"BUGPROOF_ACTUAL={actual!r}"

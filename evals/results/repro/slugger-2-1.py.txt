@@ -1,0 +1,7 @@
+import pytest
+from slugger.text import truncate
+
+def test_truncate_exceeds_max_len():
+    actual = truncate('hello world', 8)
+    # The function should never return a string longer than max_len
+    assert len(actual) <= 8, f"BUGPROOF_ACTUAL={actual!r}"

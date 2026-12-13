@@ -1,0 +1,34 @@
+{
+  "repo": "textwin",
+  "repetition": 2,
+  "run_id": "9212fd64-f229-4835-8db4-e0a186500846",
+  "status": "done",
+  "error_code": null,
+  "seeded": 2,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "textwin/windows.py",
+      "line": 19,
+      "function": "sliding_windows",
+      "stated_function": "sliding_windows",
+      "claim": "sliding_windows returns too few windows because the range stops one short",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "textwin-windows",
+      "repro_path": "evals/results/repro/textwin-2-1.py.txt"
+    }
+  ],
+  "holdout": {
+    "textwin-windows": true
+  },
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 4,
+  "tokens": 9578,
+  "models": [
+    "groq:openai/gpt-oss-120b",
+    "groq:openai/gpt-oss-20b"
+  ],
+  "wall_s": 44.157059
+}

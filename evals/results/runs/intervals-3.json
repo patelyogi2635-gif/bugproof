@@ -1,0 +1,33 @@
+{
+  "repo": "intervals",
+  "repetition": 3,
+  "run_id": "276ccfd7-6aaa-45a9-8fa6-f54b8421b401",
+  "status": "done",
+  "error_code": null,
+  "seeded": 1,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "intervals/ranges.py",
+      "line": 15,
+      "function": "overlaps",
+      "stated_function": "overlaps",
+      "claim": "overlaps incorrectly returns False for intervals that only touch at an endpoint.",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "intervals-overlaps",
+      "repro_path": "evals/results/repro/intervals-3-1.py.txt"
+    }
+  ],
+  "holdout": {
+    "intervals-overlaps": true
+  },
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 4,
+  "tokens": 8119,
+  "models": [
+    "groq:openai/gpt-oss-120b"
+  ],
+  "wall_s": 60.454758
+}

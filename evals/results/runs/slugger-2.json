@@ -1,0 +1,33 @@
+{
+  "repo": "slugger",
+  "repetition": 2,
+  "run_id": "1be23f79-b1cb-41f8-82e5-bbe6e91ed07e",
+  "status": "done",
+  "error_code": null,
+  "seeded": 2,
+  "findings": [
+    {
+      "seq": 1,
+      "file": "slugger/text.py",
+      "line": 34,
+      "function": "truncate",
+      "stated_function": "truncate",
+      "claim": "truncate returns a string longer than max_len for texts that need truncation",
+      "status": "fixed",
+      "fix_warnings": 0,
+      "matched_bug": "slugger-truncate",
+      "repro_path": "evals/results/repro/slugger-2-1.py.txt"
+    }
+  ],
+  "holdout": {
+    "slugger-truncate": true
+  },
+  "holdout_problem": null,
+  "regressions": [],
+  "llm_calls": 5,
+  "tokens": 11020,
+  "models": [
+    "groq:openai/gpt-oss-120b"
+  ],
+  "wall_s": 82.967576
+}

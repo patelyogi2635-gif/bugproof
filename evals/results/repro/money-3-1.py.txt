@@ -1,0 +1,6 @@
+import pytest
+from money.rounding import round_to_step
+
+def test_round_to_step_halfway_rounds_down():
+    actual = round_to_step(25, 10)
+    assert actual == 30, f"BUGPROOF_ACTUAL={actual!r}"

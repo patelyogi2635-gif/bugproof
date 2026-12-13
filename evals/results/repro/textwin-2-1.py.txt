@@ -1,0 +1,7 @@
+import pytest
+from textwin.windows import sliding_windows
+
+def test_sliding_windows_missing_last():
+    actual = sliding_windows([1, 2, 3, 4], 2)
+    expected = [[1, 2], [2, 3], [3, 4]]
+    assert actual == expected, f"BUGPROOF_ACTUAL={actual!r}"

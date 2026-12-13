@@ -1,0 +1,10 @@
+import pytest
+from money.percent import discount_percent
+
+# The function should compute the discount percentage correctly.
+# For price 200 and sale_price 150, the discount is 25%.
+# The current implementation returns 400.0, indicating the arguments are swapped.
+
+def test_discount_percent_bug():
+    actual = discount_percent(200, 150)
+    assert actual == 25.0, f"BUGPROOF_ACTUAL={actual!r}"
