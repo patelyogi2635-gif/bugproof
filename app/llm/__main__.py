@@ -201,8 +201,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.probe_openrouter:
         args.provider = ProviderName.OPENROUTER.value
     if args.provider is not None:
-        settings = settings.model_copy(update={"llm_provider_order": (args.provider,)})
-    setup_logging(settings.log_level, sys.stderr)
+        settings = settings.model_copy(
+            update={"llm_provider_order": (args.provider,), "llm_openrouter_tiers": ("main", "small")}
+        )
+    setup_logging(settings, sys.stderr)
     if not provider_configs(settings):
         print("error: no API key for the chosen provider(s): set BUGPROOF_GROQ_API_KEY or ", end="", file=sys.stderr)
         print("BUGPROOF_OPENROUTER_API_KEY in .env", file=sys.stderr)

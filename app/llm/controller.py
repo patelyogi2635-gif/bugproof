@@ -38,6 +38,7 @@ from app.llm.model import (
     Role,
     RunBudget,
     Sleeper,
+    ToolMode,
     Usage,
     WireCompletion,
     discard_record,
@@ -56,6 +57,7 @@ SECONDS_PER_MINUTE = 60.0
 REMAINING_TOKENS_HEADER = "x-ratelimit-remaining-tokens"
 AUTH_HTTP_STATUS = frozenset({401, 403})
 RETRYABLE_STATUS = frozenset({CallStatus.TIMEOUT, CallStatus.UPSTREAM_ERROR})
+OUTPUT_FAILURE_CODES = frozenset({"tool_use_failed", "json_validate_failed"})
 ERROR_CODE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 UNSAFE_SOURCE_CHARS = re.compile(r"[\x00-\x1f\x7f\"<>&]")
@@ -74,6 +76,7 @@ REPAIR_INSTRUCTION = (
 )
 SECRET_REFUSED_MESSAGE = "Refused to send a prompt that contains a configured secret"
 NO_PROVIDER_MESSAGE = "No LLM provider is configured: set BUGPROOF_GROQ_API_KEY or BUGPROOF_OPENROUTER_API_KEY"
+NO_ELIGIBLE_MESSAGE = "No configured LLM provider serves this step"
 UNAVAILABLE_MESSAGE = "No LLM provider could answer"
 INVALID_OUTPUT_MESSAGE = "The model's answer did not match the expected format"
 FREE_MODEL_SUFFIX = ":free"
@@ -101,7 +104,8 @@ def provider_configs(settings: Settings) -> list[ProviderConfig]:
     Groq gets one entry per model: the main model, then ``llm_groq_small_model`` when set. Groq's rate limits are
     per model, so the small model is a real fallback with its own limiter and breaker, under the same key and data
     policy. OpenRouter always gets ``data_collection: deny`` so it never routes to an endpoint that may store or
-    train on prompts, and ``require_parameters`` so it never silently drops ``response_format``.
+    train on prompts, and ``require_parameters`` so it never silently drops ``response_format``. Groq models serve
+    every tier; OpenRouter serves only ``llm_openrouter_tiers`` (small steps by default, decision 154).
 
     Args:
         settings: Application settings.
@@ -129,6 +133,12 @@ def provider_configs(settings: Settings) -> list[ProviderConfig]:
             json_schema=getattr(settings, f"llm_{provider.value}_json_schema"),
             reasoning_effort=getattr(settings, f"llm_{provider.value}_reasoning_effort"),
             extra_body=OPENROUTER_PRIVACY if provider == ProviderName.OPENROUTER else {},
+            native_tools=getattr(settings, f"llm_{provider.value}_native_tools"),
+            tiers=(
+                frozenset(ModelTier(tier) for tier in settings.llm_openrouter_tiers)
+                if provider == ProviderName.OPENROUTER
+                else frozenset(ModelTier)
+            ),
         )
         configs.append(config)
         if provider == ProviderName.GROQ and settings.llm_groq_small_model is not None:
@@ -145,19 +155,58 @@ def provider_configs(settings: Settings) -> list[ProviderConfig]:
     return configs
 
 
-def ordered_providers(providers: list[ProviderState], tier: ModelTier) -> list[ProviderState]:
-    """Order the chain for one request: small-tier requests try the small models first, the rest keep the order.
+def serves(config: ProviderConfig, tier: ModelTier, mode: ToolMode) -> bool:
+    """Tell whether a model may take a request of this tier and tool mode.
+
+    Args:
+        config: Model configuration.
+        tier: Tier the request asks for.
+        mode: ``native`` needs native tool calling; ``json_actions`` goes only to models without it, because models
+            trained for native tools (gpt-oss) try to call the tools for real and fail with ``tool_use_failed``.
+
+    Returns:
+        True when the model may be tried.
+    """
+    if tier not in config.tiers:
+        return False
+    if mode == ToolMode.NATIVE:
+        return config.native_tools
+    if mode == ToolMode.JSON_ACTIONS:
+        return not config.native_tools
+    return True
+
+
+def ordered_providers(
+    providers: list[ProviderState], tier: ModelTier, mode: ToolMode = ToolMode.ANY
+) -> list[ProviderState]:
+    """Order the chain for one request: only models that serve it; small-tier requests try the small models first.
 
     Args:
         providers: The runtime's chain.
         tier: Tier the request asks for.
+        mode: Tool mode of the request.
 
     Returns:
         The chain in the order to try.
     """
+    eligible = [state for state in providers if serves(state.config, tier, mode)]
     if tier == ModelTier.MAIN:
-        return list(providers)
-    return sorted(providers, key=lambda state: state.config.tier != tier)
+        return eligible
+    return sorted(eligible, key=lambda state: state.config.tier != tier)
+
+
+def has_provider(runtime: LLMRuntime, tier: ModelTier, mode: ToolMode) -> bool:
+    """Tell whether any configured model serves a tier in a tool mode.
+
+    Args:
+        runtime: LLM runtime.
+        tier: Tier.
+        mode: Tool mode.
+
+    Returns:
+        True when at least one model could be tried.
+    """
+    return any(serves(state.config, tier, mode) for state in runtime.providers)
 
 
 def configured_secrets(settings: Settings) -> list[str]:
@@ -167,11 +216,19 @@ def configured_secrets(settings: Settings) -> list[str]:
         settings: Application settings.
 
     Returns:
-        API keys, the GitHub token, the database URL and its password, when at least ``MIN_SECRET_CHARS`` long.
+        API keys, the GitHub read and publish tokens, the approval token, the database URL and its password, when
+        at least ``MIN_SECRET_CHARS`` long.
     """
     found = [
         value.get_secret_value()
-        for value in (settings.groq_api_key, settings.openrouter_api_key, settings.github_token, settings.database_url)
+        for value in (
+            settings.groq_api_key,
+            settings.openrouter_api_key,
+            settings.github_token,
+            settings.publish_github_token,
+            settings.publish_approval_token,
+            settings.database_url,
+        )
         if value is not None
     ]
     if settings.database_url is not None:
@@ -323,13 +380,48 @@ def estimate_prompt_tokens(request: LLMRequest, chars_per_token: float) -> int:
         Estimated prompt tokens.
     """
     total = sum(
-        estimate_text_tokens(message.content, chars_per_token) + MESSAGE_OVERHEAD_TOKENS for message in request.messages
+        estimate_text_tokens(message_text(message), chars_per_token) + MESSAGE_OVERHEAD_TOKENS
+        for message in request.messages
     )
     if request.tools:
         total += estimate_text_tokens(json.dumps(request.tools), chars_per_token)
     if request.response_schema is not None:
         total += estimate_text_tokens(SCHEMA_INSTRUCTION + json.dumps(request.response_schema), chars_per_token)
     return total
+
+
+def message_text(message: ChatMessage) -> str:
+    """All text a message sends: its content plus the names and arguments of its tool calls.
+
+    Args:
+        message: Chat message.
+
+    Returns:
+        The text.
+    """
+    if not message.tool_calls:
+        return message.content
+    calls = "".join(f"{call.function.name}{call.function.arguments}" for call in message.tool_calls)
+    return message.content + calls
+
+
+def wire_message(message: ChatMessage) -> dict[str, Any]:
+    """Serialize one message for an OpenAI-compatible API, leaving out fields its role does not use.
+
+    Args:
+        message: Chat message.
+
+    Returns:
+        The JSON message; an assistant message with tool calls and no text sends ``content: null``.
+    """
+    wire: dict[str, Any] = {"role": message.role.value, "content": message.content}
+    if message.tool_calls:
+        wire["tool_calls"] = [call.model_dump(mode="json") for call in message.tool_calls]
+        if not message.content:
+            wire["content"] = None
+    if message.tool_call_id is not None:
+        wire["tool_call_id"] = message.tool_call_id
+    return wire
 
 
 def contains_secret(request: LLMRequest, secret_values: list[str]) -> bool:
@@ -342,7 +434,7 @@ def contains_secret(request: LLMRequest, secret_values: list[str]) -> bool:
     Returns:
         True when a secret would be sent.
     """
-    texts = [message.content for message in request.messages]
+    texts = [message_text(message) for message in request.messages]
     if request.tools:
         texts.append(json.dumps(request.tools))
     return any(secret in text for secret in secret_values for text in texts)
@@ -391,7 +483,7 @@ def build_request_body(config: ProviderConfig, request: LLMRequest, max_tokens: 
     Returns:
         JSON body.
     """
-    messages = [message.model_dump(mode="json") for message in request.messages]
+    messages = [wire_message(message) for message in request.messages]
     if request.response_schema is not None and not config.json_schema:
         instruction = SCHEMA_INSTRUCTION + json.dumps(request.response_schema)
         messages.insert(0, {"role": Role.SYSTEM.value, "content": instruction})
@@ -403,6 +495,8 @@ def build_request_body(config: ProviderConfig, request: LLMRequest, max_tokens: 
     }
     if request.tools:
         body["tools"] = request.tools
+        if request.tool_choice is not None:
+            body["tool_choice"] = request.tool_choice
     if request.response_schema is not None:
         body["response_format"] = (
             {
@@ -465,10 +559,44 @@ def provider_error_message(payload: Any, secret_values: list[str], max_chars: in
     message = error.get("message") if isinstance(error, dict) else None
     if not isinstance(message, str):
         return None
-    text = " ".join(CONTROL_CHARS.sub(" ", message).split())
+    return clean_provider_text(message, secret_values, max_chars)
+
+
+def clean_provider_text(text: str, secret_values: list[str], max_chars: int) -> str | None:
+    """Make provider text safe for one log line or a terminal: no control characters, secrets redacted, capped.
+
+    Args:
+        text: Raw text from a provider.
+        secret_values: Values from ``configured_secrets``.
+        max_chars: Most characters kept.
+
+    Returns:
+        The cleaned text, or None when nothing is left.
+    """
+    cleaned = " ".join(CONTROL_CHARS.sub(" ", text).split())
     for secret in secret_values:
-        text = text.replace(secret, "[redacted]")
-    return text[:max_chars] or None
+        cleaned = cleaned.replace(secret, "[redacted]")
+    return cleaned[:max_chars] or None
+
+
+def failed_generation(payload: Any, secret_values: list[str], max_chars: int) -> str | None:
+    """Read what the model generated before the provider refused it (Groq's ``error.failed_generation``).
+
+    Only for one capped warning log line: it is never recorded in ``llm_calls`` or stored anywhere else.
+
+    Args:
+        payload: Decoded JSON error body.
+        secret_values: Values from ``configured_secrets``.
+        max_chars: Most characters kept; 0 turns it off.
+
+    Returns:
+        The cleaned text, or None.
+    """
+    error = payload.get("error") if isinstance(payload, dict) else None
+    generation = error.get("failed_generation") if isinstance(error, dict) else None
+    if max_chars == 0 or not isinstance(generation, str):
+        return None
+    return clean_provider_text(generation, secret_values, max_chars)
 
 
 def parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
@@ -625,6 +753,9 @@ async def send_attempt(runtime: LLMRuntime, config: ProviderConfig, body: dict[s
     if runtime.show_provider_errors and outcome.http_status is not None and 400 <= outcome.http_status < 500:
         message = provider_error_message(decode_json(raw), runtime.secrets, settings.llm_max_error_chars)
         outcome = outcome.model_copy(update={"error_message": message})
+    if outcome.error_code in OUTPUT_FAILURE_CODES:
+        generation = failed_generation(decode_json(raw), runtime.secrets, settings.llm_failed_generation_log_chars)
+        outcome = outcome.model_copy(update={"failed_generation": generation})
     return outcome
 
 
@@ -893,7 +1024,10 @@ async def call_provider(
 
     A 429 pauses the provider until its Retry-After and returns at once so the caller can fall back; 401/403 opens
     the breaker for ``llm_auth_cooldown_s``; other 4xx return at once. A 400 to a json_schema request returns
-    without a breaker failure, because the caller retries it in JSON mode (``call_with_schema_fallback``).
+    without a breaker failure, because the caller retries it in JSON mode (``call_with_schema_fallback``); so does
+    a 400 about the model's own output (``tool_use_failed``, ``json_validate_failed``), which says nothing about the
+    provider's health. A timeout is retried at most ``llm_max_timeout_retries`` times: a model that timed out
+    twice is not going to answer this request in time (decision 155).
 
     Args:
         runtime: LLM runtime.
@@ -913,6 +1047,7 @@ async def call_provider(
     body = build_request_body(config, request, max_tokens)
     outcome = AttemptOutcome(status=CallStatus.RATE_LIMITED, error_code="local_limit")
     attempts = 0
+    timeouts = 0
     for retry in range(settings.llm_max_retries + 1):
         if not await acquire_limiter(runtime, state, estimate):
             return AttemptOutcome(status=CallStatus.RATE_LIMITED, error_code="local_limit"), attempts
@@ -923,6 +1058,7 @@ async def call_provider(
         refund_limiter(state.limiter, estimate - charged)
         sync_limiter(state.limiter, outcome.remaining_tokens)
         await record_call(runtime, attempt_record(budget, request, config, retry, outcome, estimate, charged))
+        log_failed_generation(request, config, outcome)
         now = runtime.clock()
         if outcome.status == CallStatus.OK:
             record_breaker_success(state.breaker)
@@ -937,11 +1073,15 @@ async def call_provider(
             state.breaker.probing = False
             logger.error("llm_auth_failed", extra={"provider": config.name.value, "model": config.model})
             return outcome, attempts
-        if outcome.status == CallStatus.BAD_REQUEST and schema_mode:
+        if outcome.status == CallStatus.BAD_REQUEST and (schema_mode or outcome.error_code in OUTPUT_FAILURE_CODES):
             return outcome, attempts
         record_breaker_failure(state.breaker, now, settings.llm_breaker_threshold, settings.llm_breaker_cooldown_s)
         if outcome.status not in RETRYABLE_STATUS or retry == settings.llm_max_retries:
             return outcome, attempts
+        if outcome.status == CallStatus.TIMEOUT:
+            timeouts += 1
+            if timeouts > settings.llm_max_timeout_retries:
+                return outcome, attempts
         if now < state.breaker.open_until:
             return outcome, attempts
         delay = outcome.retry_after_s
@@ -951,6 +1091,28 @@ async def call_provider(
             return outcome, attempts
         await runtime.sleep(delay)
     return outcome, attempts
+
+
+def log_failed_generation(request: LLMRequest, config: ProviderConfig, outcome: AttemptOutcome) -> None:
+    """Log what the model generated when the provider refused its output, so a bad prompt can be debugged.
+
+    Args:
+        request: LLM request.
+        config: Model called.
+        outcome: Attempt outcome; only output failures with a ``failed_generation`` are logged.
+    """
+    if outcome.error_code not in OUTPUT_FAILURE_CODES:
+        return
+    logger.warning(
+        "llm_failed_generation",
+        extra={
+            "provider": config.name.value,
+            "model": config.model,
+            "step": request.step,
+            "error_code": outcome.error_code,
+            "failed_generation": outcome.failed_generation,
+        },
+    )
 
 
 async def call_with_schema_fallback(
@@ -1041,7 +1203,9 @@ async def call_providers(
         The first successful result.
 
     Raises:
-        AppError: LLM_UNAVAILABLE when no provider is configured or none answered.
+        AppError: LLM_UNAVAILABLE when no provider is configured, none serves the request's tier and tool mode, or
+            none answered; LLM_INVALID_OUTPUT when every model failed on its own output (``tool_use_failed``,
+            ``json_validate_failed``), so the caller treats it like an invalid answer instead of an outage.
     """
     if not runtime.providers:
         logger.error(
@@ -1049,8 +1213,19 @@ async def call_providers(
             extra={"step": request.step, "provider_order": list(runtime.settings.llm_provider_order)},
         )
         raise AppError(ErrorCode.LLM_UNAVAILABLE, NO_PROVIDER_MESSAGE, {"reason": "no_provider_configured"})
+    chain = ordered_providers(runtime.providers, request.tier, request.tool_mode)
+    if not chain:
+        logger.error(
+            "llm_no_provider_for_step",
+            extra={"step": request.step, "tier": request.tier.value, "tool_mode": request.tool_mode.value},
+        )
+        raise AppError(
+            ErrorCode.LLM_UNAVAILABLE,
+            NO_ELIGIBLE_MESSAGE,
+            {"reason": "no_provider_for_step", "tier": request.tier.value, "tool_mode": request.tool_mode.value},
+        )
     failures: list[ProviderFailure] = []
-    for state in ordered_providers(runtime.providers, request.tier):
+    for state in chain:
         name = state.config.name
         model = state.config.model
         reason = skip_reason(state, prompt_tokens + max_tokens, runtime.clock())
@@ -1078,6 +1253,15 @@ async def call_providers(
                 attempts=attempts,
                 message=outcome.error_message,
             )
+        )
+    if all(failure.error_code in OUTPUT_FAILURE_CODES for failure in failures):
+        raise AppError(
+            ErrorCode.LLM_INVALID_OUTPUT,
+            INVALID_OUTPUT_MESSAGE,
+            {
+                "step": request.step,
+                "providers": [failure.model_dump(mode="json", exclude={"message"}) for failure in failures],
+            },
         )
     raise unavailable_error(runtime, failures)
 
@@ -1133,8 +1317,9 @@ async def complete(runtime: LLMRuntime, request: LLMRequest, budget: RunBudget) 
         The first successful answer.
 
     Raises:
-        AppError: INTERNAL_ERROR when the prompt contains a configured secret, LLM_BUDGET_EXCEEDED, or
-            LLM_UNAVAILABLE when no provider answered.
+        AppError: INTERNAL_ERROR when the prompt contains a configured secret, LLM_BUDGET_EXCEEDED,
+            LLM_UNAVAILABLE when no provider answered, or LLM_INVALID_OUTPUT when every model failed on its own
+            output.
     """
     settings = runtime.settings
     if contains_secret(request, runtime.secrets):

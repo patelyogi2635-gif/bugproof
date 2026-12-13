@@ -176,7 +176,7 @@ async def test_400_in_json_mode_too_falls_back_to_the_next_provider() -> None:
     assert result.provider.value == "openrouter"
     assert result.attempts == 3
     assert statuses(fake.records) == ["bad_request", "bad_request", "ok"]
-    assert fake.runtime.providers[0].breaker.failures == 1
+    assert fake.runtime.providers[0].breaker.failures == 0
 
 
 async def test_both_groq_models_get_their_own_json_mode_retry() -> None:

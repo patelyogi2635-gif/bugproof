@@ -274,7 +274,8 @@ async def transition_status(
 
     The check and the write are one UPDATE, so two concurrent callers can never both succeed. This path never
     starts a run (only ``claim_next_run`` does, because a running run must hold a lease), and it clears any lease,
-    so a worker still holding one is fenced out on its next write.
+    so a worker still holding one is fenced out on its next write. A terminal move keeps an earlier ``finished_at``
+    (the end of the analysis), so publishing or rejecting later does not rewrite it.
 
     Args:
         conn: Connection inside an open transaction.
@@ -300,7 +301,7 @@ async def transition_status(
         **CLEARED_LEASE,
     }
     if to in TERMINAL_STATUSES:
-        values["finished_at"] = func.now()
+        values["finished_at"] = func.coalesce(runs.c.finished_at, func.now())
     statement = (
         update(runs)
         .where(runs.c.id == run_id, runs.c.status.in_([status.value for status in allowed_from]))
@@ -484,9 +485,15 @@ async def extend_lease(conn: AsyncConnection, run_id: UUID, lease_token: UUID, l
 
 
 async def complete_run(
-    conn: AsyncConnection, run_id: UUID, lease_token: UUID, map_schema_version: int, map_config_hash: str
+    conn: AsyncConnection,
+    run_id: UUID,
+    lease_token: UUID,
+    map_schema_version: int,
+    map_config_hash: str,
+    status: RunStatus = RunStatus.DONE,
 ) -> RunRecord | None:
-    """Mark a leased run ``done`` and release its lease.
+    """Mark a leased run as finished (``done``, or ``awaiting_approval`` when it has fixes to publish) and release
+    its lease.
 
     Args:
         conn: Connection inside an open transaction.
@@ -494,15 +501,21 @@ async def complete_run(
         lease_token: Token from the claim.
         map_schema_version: Schema version of the stored repo map.
         map_config_hash: Config hash of the stored repo map.
+        status: ``done`` or ``awaiting_approval``.
 
     Returns:
         The finished run, or None when the lease is no longer ours.
+
+    Raises:
+        ValueError: For another status (a programming error).
     """
+    if status not in {RunStatus.DONE, RunStatus.AWAITING_APPROVAL}:
+        raise ValueError("a run completes as done or awaiting_approval")
     statement = (
         update(runs)
         .where(*fenced(run_id, lease_token))
         .values(
-            status=RunStatus.DONE.value,
+            status=status.value,
             map_schema_version=map_schema_version,
             map_config_hash=map_config_hash,
             finished_at=func.now(),

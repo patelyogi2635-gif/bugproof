@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BUGPROOF_LOG_FORMAT: json
+
 jobs:
   linux:
     name: checks (ubuntu, with postgres and docker sandbox)

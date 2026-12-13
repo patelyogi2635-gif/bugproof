@@ -20,6 +20,8 @@ RUFF_RULE_PATTERN = re.compile(r"[A-Z]{1,10}[0-9]{0,4}")
 BANDIT_RULE_PATTERN = re.compile(r"B[0-9]{3}")
 LLM_BASE_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$"
 LLM_MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
+REPO_FULL_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+MIN_APPROVAL_TOKEN_CHARS = 16
 
 
 def agent_hard_limit_s(settings: "Settings") -> float:
@@ -90,11 +92,14 @@ class Settings(BaseSettings):
         env_prefix="BUGPROOF_",
         env_ignore_empty=True,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.8.0"
+    app_version: str = "0.9.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_format: Literal["text", "json"] = "text"
+    log_value_max_chars: int = Field(default=300, ge=20, le=10_000)
     request_id_max_length: int = Field(default=128, ge=16, le=256)
     github_token: SecretStr | None = None
     github_api_url: str = "https://api.github.com"
@@ -235,6 +240,7 @@ class Settings(BaseSettings):
     llm_groq_tpm: int = Field(default=8000, ge=100)
     llm_groq_json_schema: bool = True
     llm_groq_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    llm_groq_native_tools: bool = True
     llm_groq_small_model: str | None = Field(default="openai/gpt-oss-20b", pattern=LLM_MODEL_PATTERN)
     llm_groq_small_rpm: int = Field(default=30, ge=1)
     llm_groq_small_tpm: int = Field(default=8000, ge=100)
@@ -244,10 +250,13 @@ class Settings(BaseSettings):
     llm_openrouter_tpm: int = Field(default=20_000, ge=100)
     llm_openrouter_json_schema: bool = False
     llm_openrouter_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    llm_openrouter_native_tools: bool = False
+    llm_openrouter_tiers: tuple[Literal["main", "small"], ...] = ("small",)
     llm_connect_timeout_s: float = Field(default=5.0, gt=0)
     llm_read_timeout_s: float = Field(default=60.0, gt=0)
     llm_call_timeout_s: float = Field(default=90.0, gt=0)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_max_timeout_retries: int = Field(default=1, ge=0, le=5)
     llm_backoff_base_s: float = Field(default=1.0, ge=0)
     llm_backoff_max_s: float = Field(default=8.0, ge=0)
     llm_max_wait_s: float = Field(default=20.0, ge=0)
@@ -262,6 +271,7 @@ class Settings(BaseSettings):
     llm_max_response_bytes: int = Field(default=1024 * 1024, ge=1024)
     llm_max_repair_chars: int = Field(default=4000, ge=100)
     llm_max_error_chars: int = Field(default=300, ge=50)
+    llm_failed_generation_log_chars: int = Field(default=500, ge=0, le=4000)
     llm_probe_max_models: int = Field(default=8, ge=1, le=50)
     llm_max_connections: int = Field(default=10, ge=1)
     agent_enabled: bool = True
@@ -275,6 +285,7 @@ class Settings(BaseSettings):
     agent_min_call_tokens: int = Field(default=3000, ge=100)
     agent_verify_timeout_s: float = Field(default=720.0, gt=0)
     agent_hunt_map_tokens: int = Field(default=1000, ge=100)
+    agent_hunt_source_tokens: int = Field(default=1800, ge=0)
     agent_hunt_max_findings: int = Field(default=15, ge=0, le=100)
     agent_hunt_max_failing_tests: int = Field(default=10, ge=0, le=100)
     agent_read_max_lines: int = Field(default=150, ge=10, le=1000)
@@ -296,6 +307,16 @@ class Settings(BaseSettings):
     report_max_suggestions: int = Field(default=50, ge=0)
     report_output_max_chars: int = Field(default=2000, ge=200)
     report_markdown_max_chars: int = Field(default=60_000, ge=5000, le=65_000)
+    publish_enabled: bool = False
+    publish_allowed_repos: tuple[str, ...] = ()
+    publish_github_token: SecretStr | None = None
+    publish_approval_token: SecretStr | None = None
+    publish_write_interval_s: float = Field(default=1.0, ge=0)
+    publish_job_timeout_s: float = Field(default=300.0, gt=0)
+    publish_max_files: int = Field(default=20, ge=1, le=100)
+    publish_max_file_bytes: int = Field(default=1024 * 1024, ge=1024)
+    publish_reject_reason_max_chars: int = Field(default=500, ge=1, le=5000)
+    publish_upstream_message_max_chars: int = Field(default=200, ge=20, le=2000)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":
@@ -394,12 +415,15 @@ class Settings(BaseSettings):
             The unchanged settings.
 
         Raises:
-            ValueError: When the provider order is empty or repeats a provider, the largest request does not fit a
+            ValueError: When the provider order or OpenRouter's tiers are empty or repeat an entry, the largest
+                request does not fit a
                 model's TPM limit, the small Groq model equals the main one, or ``llm_read_timeout_s`` is not smaller
                 than ``llm_call_timeout_s``.
         """
         if not self.llm_provider_order or len(set(self.llm_provider_order)) != len(self.llm_provider_order):
             raise ValueError("llm_provider_order must list each provider once")
+        if not self.llm_openrouter_tiers or len(set(self.llm_openrouter_tiers)) != len(self.llm_openrouter_tiers):
+            raise ValueError("llm_openrouter_tiers must list at least one tier, each once")
         largest_request = self.llm_max_prompt_tokens + self.llm_max_output_tokens
         tpm_by_provider = {"groq": self.llm_groq_tpm, "openrouter": self.llm_openrouter_tpm}
         for provider in self.llm_provider_order:
@@ -433,8 +457,33 @@ class Settings(BaseSettings):
             raise ValueError("agent_max_verify must not be larger than agent_max_hypotheses")
         if self.agent_hunt_map_tokens * 2 >= self.llm_max_prompt_tokens:
             raise ValueError("agent_hunt_map_tokens must be smaller than half of llm_max_prompt_tokens")
+        if self.agent_hunt_map_tokens + self.agent_hunt_source_tokens >= self.llm_max_prompt_tokens:
+            raise ValueError(
+                "agent_hunt_map_tokens + agent_hunt_source_tokens must be smaller than llm_max_prompt_tokens"
+            )
         if self.session_exec_timeout_s >= self.sandbox_test_timeout_s:
             raise ValueError("session_exec_timeout_s must be smaller than sandbox_test_timeout_s")
+        return self
+
+    @model_validator(mode="after")
+    def check_publish(self) -> "Settings":
+        """Reject publish settings that would leave the approve endpoint open or the allowlist ambiguous.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When publishing is enabled without an approval token, the token is shorter than
+                ``MIN_APPROVAL_TOKEN_CHARS``, or an allowlist entry is not ``owner/name``. Token values are never
+                put in a message.
+        """
+        if any(REPO_FULL_NAME_PATTERN.fullmatch(name) is None or ".." in name for name in self.publish_allowed_repos):
+            raise ValueError("publish_allowed_repos must list repositories as owner/name")
+        token = self.publish_approval_token
+        if token is not None and len(token.get_secret_value()) < MIN_APPROVAL_TOKEN_CHARS:
+            raise ValueError(f"publish_approval_token must be at least {MIN_APPROVAL_TOKEN_CHARS} characters")
+        if self.publish_enabled and token is None:
+            raise ValueError("publish_approval_token is required when publish_enabled is true")
         return self
 
     @field_validator("log_level", mode="before")
@@ -449,6 +498,19 @@ class Settings(BaseSettings):
             The value upper-cased when it is a string, otherwise unchanged.
         """
         return value.upper() if isinstance(value, str) else value
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def normalize_log_format(cls, value: Any) -> Any:
+        """Accept the log format in any letter case, for example "JSON".
+
+        Args:
+            value: Raw value from the environment or constructor.
+
+        Returns:
+            The value lower-cased when it is a string, otherwise unchanged.
+        """
+        return value.lower() if isinstance(value, str) else value
 
     @field_validator("database_url")
     @classmethod

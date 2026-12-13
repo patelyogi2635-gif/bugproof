@@ -1,12 +1,14 @@
 import ast
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.agent.fixes import (
     compare_suite,
@@ -31,29 +33,46 @@ from app.agent.model import (
     Evidence,
     EvidenceKind,
     FailureKind,
+    FixerAnswer,
     FixerTurn,
     FixReason,
     FixResult,
     FixStatus,
+    HunterAnswer,
     HunterTurn,
     HypothesisRecord,
+    NoArgs,
+    ReadFileArgs,
     RejectReason,
     ReproCheck,
+    SearchCodeArgs,
     StopReason,
     ToolAction,
+    ToolRequest,
+    ToolStats,
     TriageResult,
     Verdict,
+    VerifierAnswer,
     VerifierTurn,
 )
 from app.agent.prompts import (
     ACTUAL_MARKER,
+    FINAL_TOOL_DESCRIPTION,
     FIX_RETRY_HEADER,
     FIXED_REPRO_FILE,
     FIXER_TASK,
     FORCE_FINAL,
+    FORCE_FINAL_NATIVE,
     HUNTER_TASK,
+    INSPECT_FIRST,
+    INVALID_TOOL_CALL,
+    JSON_TOOLS_HELP,
+    NATIVE_TOOLS_HELP,
+    NO_TOOL_CALLS_LEFT,
     REPRO_FILE,
     RETRY_HEADER,
+    TOOL_CALL_REQUIRED,
+    TOOL_DESCRIPTIONS,
     TRIAGE_TASK,
     VERIFIER_TASK,
 )
@@ -61,14 +80,25 @@ from app.agent.tools import (
     baseline_text,
     cap_text,
     findings_text,
+    is_tool_error,
     numbered,
     read_repo_text,
     run_tool,
+    tool_error,
 )
 from app.core.config import Settings, agent_hard_limit_s
-from app.core.errors import AppError, ErrorCode
-from app.llm.controller import complete_structured, estimate_prompt_tokens, system_prompt, wrap_untrusted
-from app.llm.model import ChatMessage, LLMRequest, ModelTier, Role
+from app.core.errors import AppError, ErrorCode, summarize_validation_errors
+from app.llm.controller import (
+    complete,
+    complete_structured,
+    estimate_prompt_tokens,
+    estimate_text_tokens,
+    has_provider,
+    parse_structured,
+    system_prompt,
+    wrap_untrusted,
+)
+from app.llm.model import ChatMessage, LLMRequest, ModelTier, Role, ToolCall, ToolMode
 from app.repomap.controller import build_module_index, render_repo_map
 from app.repomap.model import FileOutline, RepoMap, Symbol
 from app.runs.model import EventType, FindingStatus
@@ -99,6 +129,27 @@ FORBIDDEN_EXIT_CALLS = frozenset({("sys", "exit"), ("os", "_exit")})
 EXCEPTION_PATTERN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?::|$)")
 ACTUAL_PATTERN = re.compile(re.escape(ACTUAL_MARKER) + r"(.*)")
 WHITESPACE = re.compile(r"\s+")
+LOG_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
+LOG_FIELD_CHARS = 200
+OUTPUT_ROLES = frozenset({Role.USER, Role.TOOL})
+MAX_CALLS_PER_TURN = 5
+MAX_REPAIRS = 1
+MAX_ARGUMENT_ERRORS = 5
+SOURCE_BLOCK_OVERHEAD_TOKENS = 10
+SOURCE_PROMPT_RESERVE_TOKENS = 300
+TOOL_ARGS: dict[ToolAction, type[BaseModel]] = {
+    ToolAction.READ_FILE: ReadFileArgs,
+    ToolAction.SEARCH_CODE: SearchCodeArgs,
+    ToolAction.GET_REPO_MAP: NoArgs,
+    ToolAction.GET_FINDINGS: NoArgs,
+    ToolAction.GET_BASELINE: NoArgs,
+}
+NATIVE_ACTIONS = {action.value: action for action in TOOL_ARGS}
+FINAL_TOOLS: dict[type[BaseModel], tuple[str, type[BaseModel], str]] = {
+    HunterTurn: ("submit_hypotheses", HunterAnswer, "hypotheses"),
+    VerifierTurn: ("submit_repro", VerifierAnswer, "repro"),
+    FixerTurn: ("submit_patch", FixerAnswer, "patch"),
+}
 
 TRANSITIONS: tuple[tuple[AgentNode, Condition, AgentNode], ...] = (
     (AgentNode.HUNT, Condition.STOPPED, AgentNode.REPORT),
@@ -662,18 +713,24 @@ def stop_reason(ctx: AgentContext, state: AgentState) -> StopReason | None:
     return None
 
 
-def prompt_tokens(messages: list[ChatMessage], schema: dict[str, Any], settings: Settings) -> int:
-    """Estimate the prompt of a structured call the way the LLM layer does.
+def prompt_tokens(
+    messages: list[ChatMessage],
+    schema: dict[str, Any] | None,
+    settings: Settings,
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Estimate the prompt of a call the way the LLM layer does.
 
     Args:
         messages: Messages.
-        schema: Response JSON schema.
+        schema: Response JSON schema (JSON actions), or None.
         settings: Application settings.
+        tools: Native tool definitions, or None.
 
     Returns:
         Estimated tokens.
     """
-    request = LLMRequest(step="estimate", messages=messages, response_schema=schema)
+    request = LLMRequest(step="estimate", messages=messages, response_schema=schema, tools=tools)
     return estimate_prompt_tokens(request, settings.llm_chars_per_token)
 
 
@@ -686,58 +743,63 @@ def shorten(message: ChatMessage, over_tokens: int, settings: Settings) -> ChatM
         settings: Application settings (``llm_chars_per_token``).
 
     Returns:
-        The shortened message.
+        The shortened message (a tool message keeps its ``tool_call_id``).
     """
     keep = max(200, len(message.content) - int((over_tokens + 50) * settings.llm_chars_per_token))
-    return ChatMessage(role=message.role, content=message.content[:keep] + TRUNCATED)
+    return message.model_copy(update={"content": message.content[:keep] + TRUNCATED})
 
 
-def fit_messages(messages: list[ChatMessage], schema: dict[str, Any], settings: Settings) -> list[ChatMessage]:
+def fit_messages(
+    messages: list[ChatMessage],
+    schema: dict[str, Any] | None,
+    settings: Settings,
+    tools: list[dict[str, Any]] | None = None,
+) -> list[ChatMessage]:
     """Keep a tool loop's prompt under ``llm_max_prompt_tokens``.
 
-    Older tool outputs are replaced by a note first, then the newest message is cut, then the opening context.
+    Tool outputs older than the newest assistant turn are replaced by a note first, then the newest message is cut,
+    then the opening context.
 
     Args:
-        messages: System, context, then assistant and tool-output pairs.
-        schema: Response JSON schema.
+        messages: System, context, then assistant turns, each followed by its tool output(s).
+        schema: Response JSON schema (JSON actions), or None.
         settings: Application settings.
+        tools: Native tool definitions, or None.
 
     Returns:
         Messages that fit, as far as cutting text can make them fit.
     """
     limit = settings.llm_max_prompt_tokens
-    if prompt_tokens(messages, schema, settings) <= limit:
+    if prompt_tokens(messages, schema, settings, tools) <= limit:
         return messages
     last = len(messages) - 1
+    newest = max((index for index, message in enumerate(messages) if message.role == Role.ASSISTANT), default=last)
     fitted = [
-        ChatMessage(role=Role.USER, content=OMITTED_TOOL_OUTPUT)
-        if 2 <= index < last and message.role == Role.USER
+        message.model_copy(update={"content": OMITTED_TOOL_OUTPUT})
+        if 2 <= index < newest and message.role in OUTPUT_ROLES
         else message
         for index, message in enumerate(messages)
     ]
     for index in (last, 1):
-        over = prompt_tokens(fitted, schema, settings) - limit
+        over = prompt_tokens(fitted, schema, settings, tools) - limit
         if over <= 0:
             break
         fitted[index] = shorten(fitted[index], over, settings)
     return fitted
 
 
-async def ask[T: BaseModel](
-    ctx: AgentContext, state: AgentState, step: str, tier: ModelTier, messages: list[ChatMessage], schema: type[T]
-) -> tuple[T | None, str | None]:
-    """Make one structured LLM call within the run's limits.
+async def guarded_call[R](
+    ctx: AgentContext, state: AgentState, call: Callable[[], Awaitable[R]]
+) -> tuple[R | None, str | None]:
+    """Make one LLM call within the run's limits and turn the expected LLM errors into problems.
 
     Args:
         ctx: Agent context.
         state: Graph state (its call count grows; a spent budget sets ``stop_reason``).
-        step: Step name recorded in ``llm_calls``.
-        tier: Model tier.
-        messages: Messages.
-        schema: Expected answer.
+        call: The call to make.
 
     Returns:
-        ``(answer, None)``, or ``(None, problem)`` where problem is ``invalid_output`` or ``prompt_too_large``, or
+        ``(result, None)``, or ``(None, problem)`` where problem is ``invalid_output`` or ``prompt_too_large``, or
         ``(None, None)`` when the agent must stop.
 
     Raises:
@@ -747,13 +809,9 @@ async def ask[T: BaseModel](
     if reason is not None:
         state.stop_reason = reason
         return None, None
-    json_schema = schema.model_json_schema()
-    request = LLMRequest(
-        step=step, tier=tier, messages=fit_messages(messages, json_schema, ctx.settings), response_schema_name=step
-    )
     state.llm_calls += 1
     try:
-        answer, _ = await complete_structured(ctx.runtime, request, schema, ctx.budget)
+        return await call(), None
     except AppError as exc:
         if exc.code == ErrorCode.LLM_BUDGET_EXCEEDED and exc.details.get("reason") == "prompt_too_large":
             return None, "prompt_too_large"
@@ -763,92 +821,640 @@ async def ask[T: BaseModel](
         if exc.code == ErrorCode.LLM_INVALID_OUTPUT:
             return None, "invalid_output"
         raise
-    return answer, None
+
+
+async def ask[T: BaseModel](
+    ctx: AgentContext,
+    state: AgentState,
+    step: str,
+    tier: ModelTier,
+    messages: list[ChatMessage],
+    schema: type[T],
+    mode: ToolMode = ToolMode.ANY,
+) -> tuple[T | None, str | None]:
+    """Make one structured LLM call within the run's limits.
+
+    Args:
+        ctx: Agent context.
+        state: Graph state.
+        step: Step name recorded in ``llm_calls``.
+        tier: Model tier.
+        messages: Messages.
+        schema: Expected answer.
+        mode: ``json_actions`` inside a JSON-actions tool loop, so only models without native tools answer.
+
+    Returns:
+        As ``guarded_call``, with the validated answer.
+
+    Raises:
+        AppError: LLM_UNAVAILABLE when no model answered (the job retries later).
+    """
+    json_schema = schema.model_json_schema()
+    request = LLMRequest(
+        step=step,
+        tier=tier,
+        messages=fit_messages(messages, json_schema, ctx.settings),
+        response_schema_name=step,
+        tool_mode=mode,
+    )
+    answered, problem = await guarded_call(
+        ctx, state, partial(complete_structured, ctx.runtime, request, schema, ctx.budget)
+    )
+    if answered is None:
+        return None, problem
+    return answered[0], None
+
+
+def inline_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a Pydantic JSON schema's ``$ref`` entries and drop titles, for a tool's ``parameters``.
+
+    Args:
+        schema: ``model_json_schema()`` output (no recursive models).
+
+    Returns:
+        A self-contained schema.
+    """
+    defs = schema.get("$defs", {})
+
+    def resolve(node: Any) -> Any:
+        if isinstance(node, list):
+            return [resolve(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            target = resolve(defs[str(node["$ref"]).rsplit("/", 1)[-1]])
+            return {**target, **{key: resolve(value) for key, value in node.items() if key != "$ref"}}
+        return {
+            key: resolve(value)
+            for key, value in node.items()
+            if key != "$defs" and not (key == "title" and isinstance(value, str))
+        }
+
+    return resolve(schema)
+
+
+def function_tool(name: str, description: str, model: type[BaseModel]) -> dict[str, Any]:
+    """Build one native tool definition from a Pydantic model.
+
+    Args:
+        name: Function name.
+        description: What it does.
+        model: Its arguments.
+
+    Returns:
+        An OpenAI-style ``{"type": "function", ...}`` entry.
+    """
+    parameters = inline_schema(model.model_json_schema())
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
+
+
+def tool_definitions(final_tool: str, answer_model: type[BaseModel]) -> list[dict[str, Any]]:
+    """The read-only tools plus the step's answer tool, for a native tool loop.
+
+    Args:
+        final_tool: Name of the answer tool.
+        answer_model: Its arguments: the step's answer.
+
+    Returns:
+        Tool definitions.
+    """
+    tools = [function_tool(action.value, TOOL_DESCRIPTIONS[action.value], model) for action, model in TOOL_ARGS.items()]
+    return [*tools, function_tool(final_tool, FINAL_TOOL_DESCRIPTION, answer_model)]
+
+
+def normalize_tool_call(item: Any) -> Any:
+    """Accept a tool call whose arguments arrive as an object instead of a JSON string.
+
+    Args:
+        item: One raw ``tool_calls`` entry.
+
+    Returns:
+        The entry with string arguments, or the input unchanged.
+    """
+    function = item.get("function") if isinstance(item, dict) else None
+    if isinstance(function, dict) and isinstance(function.get("arguments"), dict):
+        return {**item, "function": {**function, "arguments": json.dumps(function["arguments"])}}
+    return item
+
+
+def parse_tool_calls(raw: list[dict[str, Any]]) -> list[ToolCall] | None:
+    """Validate the tool calls of one answer, keeping at most ``MAX_CALLS_PER_TURN``.
+
+    Args:
+        raw: ``tool_calls`` from the LLM result.
+
+    Returns:
+        The calls (empty when the model answered with text), or None when one is malformed.
+    """
+    try:
+        return [ToolCall.model_validate(normalize_tool_call(item)) for item in raw[:MAX_CALLS_PER_TURN]]
+    except ValidationError:
+        return None
+
+
+def echo_call(call: ToolCall) -> ToolCall:
+    """Copy a tool call for the conversation history, with long or broken arguments replaced by ``{}``.
+
+    Args:
+        call: Tool call from the model.
+
+    Returns:
+        The call to send back.
+    """
+    arguments = call.function.arguments
+    try:
+        json.loads(arguments)
+        valid = len(arguments) <= ASSISTANT_ECHO_CHARS
+    except ValueError:
+        valid = False
+    return call.model_copy(
+        update={"function": call.function.model_copy(update={"arguments": arguments if valid else "{}"})}
+    )
+
+
+def validate_arguments[M: BaseModel](model: type[M], arguments: str) -> tuple[M | None, str | None]:
+    """Validate tool arguments with Pydantic.
+
+    Args:
+        model: Arguments model.
+        arguments: JSON text from the model.
+
+    Returns:
+        ``(arguments, None)`` or ``(None, error text for the model)``; the error never repeats the input.
+    """
+    try:
+        return model.model_validate_json(arguments or "{}"), None
+    except ValidationError as exc:
+        errors = summarize_validation_errors(exc.errors())[:MAX_ARGUMENT_ERRORS]
+        return None, tool_error(f"invalid arguments: {json.dumps(errors)}")
+
+
+def tool_request(action: ToolAction, arguments: BaseModel) -> ToolRequest:
+    """Turn validated native arguments into the tool request both loop modes use.
+
+    Args:
+        action: Tool.
+        arguments: Validated arguments.
+
+    Returns:
+        The request.
+    """
+    return ToolRequest(action=action, **arguments.model_dump())
+
+
+async def execute_tool(ctx: AgentContext, request: ToolRequest, stats: ToolStats) -> str:
+    """Run one whitelisted, read-only tool in a thread and count it.
+
+    Args:
+        ctx: Agent context.
+        request: Tool and arguments.
+        stats: Loop statistics (calls and files read grow).
+
+    Returns:
+        The tool's capped text output (errors are text too).
+    """
+    output = await asyncio.to_thread(
+        run_tool,
+        request.action,
+        request.path,
+        request.start_line,
+        request.end_line,
+        request.query,
+        ctx.repo_dir,
+        ctx.repo_map,
+        ctx.scan_findings,
+        ctx.baseline,
+        ctx.settings,
+    )
+    stats.calls += 1
+    if request.action == ToolAction.READ_FILE and request.path and not is_tool_error(output):
+        stats.files_read.append(request.path)
+    return output
+
+
+def log_safe(text: str | None) -> str | None:
+    """Make a model-chosen name or path safe for one log field.
+
+    Args:
+        text: Tool name or path from the model.
+
+    Returns:
+        The text without control characters, capped, or None.
+    """
+    if text is None:
+        return None
+    return LOG_UNSAFE.sub("_", text)[:LOG_FIELD_CHARS]
+
+
+def log_tool_calls(step: str, turn: int, mode: ToolMode, calls: list[tuple[str, str | None]]) -> None:
+    """Log one turn's tool calls: action and path only, never queries, arguments or outputs.
+
+    Args:
+        step: Step name.
+        turn: Turn number in the loop, from 1.
+        mode: Tool mode.
+        calls: ``(action, path)`` per call.
+    """
+    logger.info(
+        "agent_tool_calls",
+        extra={
+            "step": step,
+            "turn": turn,
+            "tool_mode": mode.value,
+            "calls": [{"action": log_safe(action), "path": log_safe(path)} for action, path in calls],
+        },
+    )
+
+
+def call_path(call: ToolCall) -> str | None:
+    """Read the path argument of a read_file call for the log, without validating the rest.
+
+    Args:
+        call: Tool call.
+
+    Returns:
+        The path, or None.
+    """
+    if call.function.name != ToolAction.READ_FILE.value:
+        return None
+    try:
+        arguments = json.loads(call.function.arguments)
+    except ValueError:
+        return None
+    path = arguments.get("path") if isinstance(arguments, dict) else None
+    return path if isinstance(path, str) else None
+
+
+def calls_left_note(left: int, final_tool: str | None) -> str:
+    """The note that ends each tool output: calls left, or the order to answer now.
+
+    Args:
+        left: Tool calls left.
+        final_tool: Answer tool name in native mode; None in JSON-actions mode.
+
+    Returns:
+        Note text.
+    """
+    if left > 0:
+        return f"Tool calls left: {left}."
+    return FORCE_FINAL if final_tool is None else FORCE_FINAL_NATIVE.format(final_tool=final_tool)
+
+
+def to_turn[T: HunterTurn | VerifierTurn | FixerTurn](schema: type[T], answer: BaseModel) -> T:
+    """Turn a native final answer into the step's turn, so callers see one shape in both modes.
+
+    Args:
+        schema: Turn schema.
+        answer: Validated answer.
+
+    Returns:
+        A ``final`` turn.
+    """
+    field = FINAL_TOOLS[schema][2]
+    return schema(action=ToolAction.FINAL, **{field: getattr(answer, field)})
+
+
+async def native_tool_loop[T: HunterTurn | VerifierTurn | FixerTurn](
+    ctx: AgentContext,
+    state: AgentState,
+    step: str,
+    task: str,
+    context: str,
+    schema: type[T],
+    max_tool_calls: int,
+    stats: ToolStats,
+    review: Callable[[T, ToolStats], str | None] | None,
+) -> tuple[T | None, str | None]:
+    """Tool loop with the provider's native tool calling (``tools`` + ``tool_calls`` + ``tool`` messages).
+
+    Every call is validated with Pydantic: unknown tools and invalid arguments get an error result and count as a
+    call; calls over the cap get an error without running. One malformed answer (no tool call, invalid answer
+    arguments, or ``tool_use_failed`` from every model) gets one repair turn. Tool output is capped and wrapped as
+    untrusted, exactly as in the JSON-actions loop.
+
+    Args:
+        ctx: Agent context.
+        state: Graph state.
+        step: Step name.
+        task: Task instructions.
+        context: Opening user message.
+        schema: Turn schema.
+        max_tool_calls: Tool calls allowed before the answer.
+        stats: Loop statistics.
+        review: Optional check of an accepted final turn (see ``tool_loop``).
+
+    Returns:
+        ``(final turn, None)`` or ``(None, problem)`` as in ``guarded_call``; ``no_final_answer`` when the model
+        kept calling tools.
+
+    Raises:
+        AppError: LLM_UNAVAILABLE when no model answered.
+    """
+    final_tool, answer_model, _ = FINAL_TOOLS[schema]
+    tools = tool_definitions(final_tool, answer_model)
+    system = system_prompt(f"{task}\n\n{NATIVE_TOOLS_HELP.format(final_tool=final_tool)}")
+    messages = [
+        ChatMessage(role=Role.SYSTEM, content=system),
+        ChatMessage(role=Role.USER, content=f"{context}\n\n{calls_left_note(max_tool_calls, final_tool)}"),
+    ]
+    repairs = 0
+    nudged = False
+    for turn_number in range(1, max_tool_calls + MAX_REPAIRS + 3):
+        left = max_tool_calls - stats.calls
+        choice: str | dict[str, Any] = (
+            "required" if left > 0 else {"type": "function", "function": {"name": final_tool}}
+        )
+        request = LLMRequest(
+            step=step,
+            messages=fit_messages(messages, None, ctx.settings, tools),
+            tools=tools,
+            tool_choice=choice,
+            tool_mode=ToolMode.NATIVE,
+        )
+        result, problem = await guarded_call(ctx, state, partial(complete, ctx.runtime, request, ctx.budget))
+        if result is None:
+            if problem == "invalid_output" and repairs < MAX_REPAIRS:
+                repairs += 1
+                messages.append(ChatMessage(role=Role.USER, content=INVALID_TOOL_CALL))
+                continue
+            return None, problem
+        calls = parse_tool_calls(result.tool_calls)
+        if not calls:
+            parsed = parse_structured(result.content, answer_model)[0] if calls == [] else None
+            log_tool_calls(step, turn_number, ToolMode.NATIVE, [("text" if calls == [] else "malformed", None)])
+            if parsed is not None:
+                turn = to_turn(schema, parsed)
+                nudge = review(turn, stats) if review and not nudged and left > 0 else None
+                if nudge is None:
+                    return turn, None
+                nudged = True
+                messages += [
+                    ChatMessage(role=Role.ASSISTANT, content=(result.content or "")[:ASSISTANT_ECHO_CHARS]),
+                    ChatMessage(role=Role.USER, content=f"{nudge}\n\n{calls_left_note(left, final_tool)}"),
+                ]
+                continue
+            if repairs >= MAX_REPAIRS:
+                return None, "invalid_output"
+            repairs += 1
+            messages.append(ChatMessage(role=Role.USER, content=TOOL_CALL_REQUIRED.format(final_tool=final_tool)))
+            continue
+        log_tool_calls(step, turn_number, ToolMode.NATIVE, [(call.function.name, call_path(call)) for call in calls])
+        outputs: list[tuple[str, str]] = []
+        final: T | None = None
+        final_id: str | None = None
+        invalid_final = False
+        ran_tool = False
+        for call in calls:
+            name = call.function.name
+            if name == final_tool:
+                answer, error = validate_arguments(answer_model, call.function.arguments)
+                if answer is not None and final is None:
+                    final, final_id = to_turn(schema, answer), call.id
+                    outputs.append((call.id, "accepted"))
+                else:
+                    invalid_final = invalid_final or answer is None
+                    outputs.append((call.id, error or tool_error("give one final answer")))
+                continue
+            action = NATIVE_ACTIONS.get(name)
+            if stats.calls >= max_tool_calls:
+                outputs.append((call.id, tool_error(NO_TOOL_CALLS_LEFT.format(final_tool=final_tool))))
+                continue
+            ran_tool = True
+            if action is None:
+                stats.calls += 1
+                outputs.append((call.id, tool_error(f"unknown tool {log_safe(name)}")))
+                continue
+            arguments, error = validate_arguments(TOOL_ARGS[action], call.function.arguments)
+            if arguments is None:
+                stats.calls += 1
+                outputs.append((call.id, error or tool_error("invalid arguments")))
+                continue
+            output = await execute_tool(ctx, tool_request(action, arguments), stats)
+            outputs.append((call.id, wrap_untrusted(output, f"tool:{action.value}")))
+        if final is not None:
+            nudge = review(final, stats) if review and not nudged and stats.calls < max_tool_calls else None
+            if nudge is None:
+                return final, None
+            nudged = True
+            outputs = [(call_id, nudge if call_id == final_id else text) for call_id, text in outputs]
+        elif invalid_final:
+            if repairs >= MAX_REPAIRS:
+                return None, "invalid_output"
+            repairs += 1
+        elif not ran_tool:
+            return None, "no_final_answer"
+        note = calls_left_note(max_tool_calls - stats.calls, final_tool)
+        messages.append(ChatMessage(role=Role.ASSISTANT, content="", tool_calls=[echo_call(call) for call in calls]))
+        messages += [
+            ChatMessage(
+                role=Role.TOOL, tool_call_id=call_id, content=f"{text}\n\n{note}" if index == len(outputs) - 1 else text
+            )
+            for index, (call_id, text) in enumerate(outputs)
+        ]
+    return None, "no_final_answer"
+
+
+async def json_tool_loop[T: HunterTurn | VerifierTurn | FixerTurn](
+    ctx: AgentContext,
+    state: AgentState,
+    step: str,
+    task: str,
+    context: str,
+    schema: type[T],
+    max_tool_calls: int,
+    stats: ToolStats,
+    review: Callable[[T, ToolStats], str | None] | None,
+) -> tuple[T | None, str | None]:
+    """Tool loop with JSON actions: each turn is one structured answer whose ``action`` names a tool or ``final``.
+
+    Used only for models without native tool calling (decision 153).
+
+    Args:
+        ctx: Agent context.
+        state: Graph state.
+        step: Step name.
+        task: Task instructions.
+        context: Opening user message.
+        schema: Turn schema.
+        max_tool_calls: Tool calls allowed before the answer.
+        stats: Loop statistics.
+        review: Optional check of an accepted final turn (see ``tool_loop``).
+
+    Returns:
+        ``(final turn, None)`` or ``(None, problem)`` as in ``guarded_call``; ``no_final_answer`` when the model
+        kept calling tools.
+
+    Raises:
+        AppError: LLM_UNAVAILABLE when no model answered.
+    """
+    messages = [
+        ChatMessage(role=Role.SYSTEM, content=system_prompt(f"{task}\n\n{JSON_TOOLS_HELP}")),
+        ChatMessage(role=Role.USER, content=f"{context}\n\n{calls_left_note(max_tool_calls, None)}"),
+    ]
+    nudged = False
+    for turn_number in range(1, max_tool_calls + 3):
+        turn, problem = await ask(ctx, state, step, ModelTier.MAIN, messages, schema, ToolMode.JSON_ACTIONS)
+        if turn is None:
+            return None, problem
+        path = turn.path if turn.action == ToolAction.READ_FILE else None
+        log_tool_calls(step, turn_number, ToolMode.JSON_ACTIONS, [(turn.action.value, path)])
+        left = max_tool_calls - stats.calls
+        echo = ChatMessage(role=Role.ASSISTANT, content=turn.model_dump_json(exclude_none=True)[:ASSISTANT_ECHO_CHARS])
+        if turn.action == ToolAction.FINAL:
+            nudge = review(turn, stats) if review and not nudged and left > 0 else None
+            if nudge is None:
+                return turn, None
+            nudged = True
+            messages += [echo, ChatMessage(role=Role.USER, content=f"{nudge}\n\n{calls_left_note(left, None)}")]
+            continue
+        if left <= 0:
+            return None, "no_final_answer"
+        request = ToolRequest.model_validate(turn.model_dump(include=set(ToolRequest.model_fields)))
+        output = await execute_tool(ctx, request, stats)
+        wrapped = wrap_untrusted(output, f"tool:{turn.action.value}")
+        messages += [echo, ChatMessage(role=Role.USER, content=f"{wrapped}\n\n{calls_left_note(left - 1, None)}")]
+    return None, "no_final_answer"
 
 
 async def tool_loop[T: HunterTurn | VerifierTurn | FixerTurn](
     ctx: AgentContext,
     state: AgentState,
     step: str,
-    system: str,
+    task: str,
     context: str,
     schema: type[T],
     max_tool_calls: int,
+    stats: ToolStats | None = None,
+    review: Callable[[T, ToolStats], str | None] | None = None,
 ) -> tuple[T | None, str | None]:
     """Let the model call read-only tools until it gives its final answer or runs out of tool calls.
+
+    Models with native tool calling (Groq's gpt-oss) get the native loop: they are trained for it and fail with
+    ``tool_use_failed`` when asked for JSON actions. The JSON-actions loop serves only models without native tools,
+    and takes over when the native models are unavailable and such a model serves the main tier.
 
     Args:
         ctx: Agent context.
         state: Graph state.
         step: Step name.
-        system: Task instructions.
+        task: Task instructions (the loop adds the tool help for its mode).
         context: Opening user message.
         schema: Turn schema.
         max_tool_calls: Tool calls allowed before the answer.
+        stats: Loop statistics; a fresh one when None.
+        review: Called with an accepted final turn; a returned text is sent back once instead of accepting it
+            (only while tool calls are left).
 
     Returns:
-        ``(final turn, None)`` or ``(None, problem)`` as in ``ask``; ``no_final_answer`` when the model kept
-        calling tools.
+        ``(final turn, None)`` or ``(None, problem)``.
+
+    Raises:
+        AppError: LLM_UNAVAILABLE when no model answered (the job retries later).
     """
-    note = FORCE_FINAL if max_tool_calls == 0 else f"Tool calls left: {max_tool_calls}."
-    messages = [
-        ChatMessage(role=Role.SYSTEM, content=system_prompt(system)),
-        ChatMessage(role=Role.USER, content=f"{context}\n\n{note}"),
-    ]
-    for used in range(max_tool_calls + 1):
-        turn, problem = await ask(ctx, state, step, ModelTier.MAIN, messages, schema)
-        if turn is None:
-            return None, problem
-        if turn.action == ToolAction.FINAL:
-            return turn, None
-        if used == max_tool_calls:
-            return None, "no_final_answer"
-        output = await asyncio.to_thread(
-            run_tool,
-            turn.action,
-            turn.path,
-            turn.start_line,
-            turn.end_line,
-            turn.query,
-            ctx.repo_dir,
-            ctx.repo_map,
-            ctx.scan_findings,
-            ctx.baseline,
-            ctx.settings,
-        )
-        left = max_tool_calls - used - 1
-        note = FORCE_FINAL if left == 0 else f"Tool calls left: {left}."
-        messages += [
-            ChatMessage(role=Role.ASSISTANT, content=turn.model_dump_json(exclude_none=True)[:ASSISTANT_ECHO_CHARS]),
-            ChatMessage(role=Role.USER, content=f"{wrap_untrusted(output, f'tool:{turn.action.value}')}\n\n{note}"),
-        ]
-    return None, "no_final_answer"
+    stats = stats or ToolStats()
+    runtime = ctx.runtime
+    if not has_provider(runtime, ModelTier.MAIN, ToolMode.JSON_ACTIONS):
+        return await native_tool_loop(ctx, state, step, task, context, schema, max_tool_calls, stats, review)
+    if not has_provider(runtime, ModelTier.MAIN, ToolMode.NATIVE):
+        return await json_tool_loop(ctx, state, step, task, context, schema, max_tool_calls, stats, review)
+    try:
+        return await native_tool_loop(ctx, state, step, task, context, schema, max_tool_calls, stats, review)
+    except AppError as exc:
+        if exc.code != ErrorCode.LLM_UNAVAILABLE:
+            raise
+        logger.warning("agent_tool_mode_fallback", extra={"step": step, "tool_mode": ToolMode.JSON_ACTIONS.value})
+    return await json_tool_loop(
+        ctx,
+        state,
+        step,
+        task,
+        context,
+        schema,
+        max_tool_calls,
+        ToolStats(source_in_prompt=stats.source_in_prompt),
+        review,
+    )
 
 
-def hunter_context(ctx: AgentContext) -> str:
-    """Build the hunter's opening message: map, scan leads and baseline, each marked untrusted.
+def hunter_sources(ctx: AgentContext, budget_tokens: int) -> list[str]:
+    """Read the top-ranked source files whole, in hotspot order, while they fit the token budget (blocking).
+
+    A file that does not fit is skipped, so a smaller one further down may still be shown. Big repositories get
+    none and rely on the map's signatures plus ``read_file``.
 
     Args:
         ctx: Agent context.
+        budget_tokens: Most estimated tokens for all files together.
 
     Returns:
-        Message text.
+        One block per file: its path and its numbered lines, wrapped as untrusted.
+    """
+    blocks: list[str] = []
+    used = 0
+    for hotspot in ctx.repo_map.hotspots:
+        lines = read_repo_text(ctx.repo_dir, hotspot.path, ctx.settings)
+        if isinstance(lines, str) or not lines:
+            continue
+        block = f"{hotspot.path}:\n{wrap_untrusted(numbered(lines, 1), f'file:{hotspot.path}')}"
+        cost = estimate_text_tokens(block, ctx.settings.llm_chars_per_token) + SOURCE_BLOCK_OVERHEAD_TOKENS
+        if used + cost > budget_tokens:
+            continue
+        blocks.append(block)
+        used += cost
+    return blocks
+
+
+def hunter_context(ctx: AgentContext, task: str) -> tuple[str, int]:
+    """Build the hunter's opening message: map, scan leads, baseline and, when it fits, the top files' source.
+
+    Every part is marked untrusted. The source budget is ``agent_hunt_source_tokens``, lowered so the first prompt
+    stays under ``llm_max_prompt_tokens`` with the instructions and the answer schema (blocking: reads files).
+
+    Args:
+        ctx: Agent context.
+        task: The hunter's task text (counted in the prompt estimate).
+
+    Returns:
+        ``(message text, number of source files included)``.
     """
     settings = ctx.settings
     rendered = render_repo_map(ctx.repo_map, settings.agent_hunt_map_tokens, settings).text
     leads = findings_text(ctx.scan_findings, settings.agent_hunt_max_findings)
     baseline = baseline_text(ctx.baseline, settings.agent_hunt_max_failing_tests)
-    return "\n\n".join(
-        [
-            "Repository map:\n" + wrap_untrusted(rendered, "repo_map"),
-            "Static scan leads (unverified, numbered by seq):\n" + wrap_untrusted(leads, "scan"),
-            "The repository's own test run:\n" + wrap_untrusted(baseline, "baseline"),
-        ]
-    )
+    parts = [
+        "Repository map:\n" + wrap_untrusted(rendered, "repo_map"),
+        "Static scan leads (unverified, numbered by seq):\n" + wrap_untrusted(leads, "scan"),
+        "The repository's own test run:\n" + wrap_untrusted(baseline, "baseline"),
+    ]
+    base = [
+        ChatMessage(role=Role.SYSTEM, content=system_prompt(f"{task}\n\n{JSON_TOOLS_HELP}")),
+        ChatMessage(role=Role.USER, content="\n\n".join(parts)),
+    ]
+    available = settings.llm_max_prompt_tokens - prompt_tokens(base, HunterTurn.model_json_schema(), settings)
+    budget = min(settings.agent_hunt_source_tokens, available - SOURCE_PROMPT_RESERVE_TOKENS)
+    sources = hunter_sources(ctx, budget) if budget > 0 else []
+    if sources:
+        parts.append("Source of the top-ranked files (line numbers as read_file shows them):\n" + "\n\n".join(sources))
+    return "\n\n".join(parts), len(sources)
+
+
+def review_hunt(turn: HunterTurn, stats: ToolStats) -> str | None:
+    """Send an empty hunter answer back once when the hunter never looked at any code.
+
+    Args:
+        turn: The hunter's final turn.
+        stats: Loop statistics.
+
+    Returns:
+        The nudge, or None to accept the answer.
+    """
+    if turn.hypotheses or stats.source_in_prompt or stats.files_read:
+        return None
+    return INSPECT_FIRST
 
 
 async def hunt_node(ctx: AgentContext, state: AgentState) -> AgentState:
-    """Node ``hunt``: the hunter reads the map, leads and baseline, may call tools, and lists hypotheses.
+    """Node ``hunt``: the hunter reads the map, leads, baseline and top files, may call tools, and lists hypotheses.
 
     Args:
         ctx: Agent context.
@@ -857,15 +1463,27 @@ async def hunt_node(ctx: AgentContext, state: AgentState) -> AgentState:
     Returns:
         The state with the kept hypotheses (none when the hunter stopped, failed or found nothing).
     """
-    system = HUNTER_TASK.format(max_hypotheses=ctx.settings.agent_max_hypotheses)
+    settings = ctx.settings
+    task = HUNTER_TASK.format(max_hypotheses=settings.agent_max_hypotheses)
+    context, source_files = await asyncio.to_thread(hunter_context, ctx, task)
+    logger.info("agent_hunt_context", extra={"source_files": source_files})
+    stats = ToolStats(source_in_prompt=source_files > 0)
     turn, problem = await tool_loop(
-        ctx, state, "hunt", system, hunter_context(ctx), HunterTurn, ctx.settings.agent_hunt_max_tool_calls
+        ctx, state, "hunt", task, context, HunterTurn, settings.agent_hunt_max_tool_calls, stats, review_hunt
     )
     if turn is None:
         logger.info("agent_hunt_without_answer", extra={"problem": problem, "stop_reason": state.stop_reason})
         return state
     state.hypotheses, state.dropped = prepare_hypotheses(
-        turn.hypotheses or [], ctx.repo_map, ctx.settings.agent_max_hypotheses
+        turn.hypotheses or [], ctx.repo_map, settings.agent_max_hypotheses
+    )
+    logger.info(
+        "agent_hunt_answered",
+        extra={
+            "hypotheses": len(turn.hypotheses or []),
+            "kept": len(state.hypotheses),
+            "files_read": len(stats.files_read),
+        },
     )
     return state
 
@@ -1272,7 +1890,7 @@ async def fix_record(
         if turn is None or turn.patch is None:
             if state.stop_reason is not None:
                 return fix_stopped(result)
-            feedback = "Your answer was not a usable patch. Answer with action final and a patch."
+            feedback = "Your answer was not a usable patch. Give your final answer with a patch."
             result = result.model_copy(update={"attempts": attempt, "reason": FixReason.INVALID_OUTPUT})
             continue
         patch = turn.patch

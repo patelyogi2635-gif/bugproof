@@ -11,6 +11,7 @@ from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
 from app.health.routers import router as health_router
+from app.publish.routers import router as publish_router
 from app.report.routers import router as report_router
 from app.repos.controller import build_github_client
 from app.repos.routers import router as repo_router
@@ -39,6 +40,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         extra={
             "version": settings.app_version,
             "github_token_configured": settings.github_token is not None,
+            "publish_enabled": settings.publish_enabled,
+            "publish_allowed_repos": len(settings.publish_allowed_repos),
             "workspace_root": str(settings.workspace_root),
             "database_configured": app.state.engine is not None,
             "db_pool_size": settings.db_pool_size,
@@ -68,7 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pydantic.ValidationError: When a setting is invalid, so a bad config fails at startup.
     """
     settings = settings or Settings()
-    setup_logging(settings.log_level)
+    setup_logging(settings)
     app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
     app.state.settings = settings
     register_error_handlers(app)
@@ -77,4 +80,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(repo_router, prefix="/repos", tags=["repos"])
     app.include_router(runs_router, prefix="/runs", tags=["runs"])
     app.include_router(report_router, prefix="/runs", tags=["report"])
+    app.include_router(publish_router, prefix="/runs", tags=["publish"])
     return app

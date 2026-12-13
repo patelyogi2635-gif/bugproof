@@ -28,6 +28,27 @@ uv run python -m app.worker
 
 Create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests), findings with `GET /runs/<id>/findings?source=agent&status=confirmed`, one finding's proof (cited evidence, repro test, failure output, fix) with `GET /runs/<id>/findings/<seq>`, and the report of a finished run with `GET /runs/<id>/report` (`?format=markdown` for the pull request text). Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
 
+## Publishing fixes as a draft pull request
+
+Publishing is off by default. To publish to your own repository, set these in `.env` for both the API and the worker:
+
+```
+BUGPROOF_PUBLISH_ENABLED=true
+BUGPROOF_PUBLISH_ALLOWED_REPOS=["you/your-throwaway-repo"]
+BUGPROOF_PUBLISH_GITHUB_TOKEN=<fine-grained PAT: only that repo; Contents and Pull requests read and write>
+BUGPROOF_PUBLISH_APPROVAL_TOKEN=<any random string, at least 16 characters>
+```
+
+A run whose fixes were accepted then ends `awaiting_approval`. Read its report, then approve or reject it:
+
+```powershell
+$h = @{ "X-BugProof-Approval-Token" = "<approval token>" }
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/runs/<id>/approve -Headers $h
+Invoke-RestMethod http://localhost:8000/runs/<id>/publication
+```
+
+The worker re-checks the allowlist and the token's push access. It then rebuilds the reviewed changes from the pinned commit, adds the repro tests under `tests/bugproof/`, and opens a **draft** PR from `bugproof/<run-id>` to the default branch. The default branch is never written. Approving again returns the same PR. `POST /runs/<id>/reject` ends the run without publishing.
+
 ## How a bug gets confirmed
 
 After the baseline and the static scan, an agent graph runs in the worker:
@@ -58,4 +79,4 @@ Tests never read `.env`; they only need `BUGPROOF_TEST_DATABASE_URL`. Docker tes
 
 Run a repository's tests in the sandbox by hand: `uv run python -m app.sandbox <repo folder>` (`--json` for the full report, `--sweep` to remove leftover sandbox containers).
 
-Send a test prompt through the LLM layer (needs `BUGPROOF_GROQ_API_KEY` and/or `BUGPROOF_OPENROUTER_API_KEY` in `.env`): `uv run python -m app.llm "What is 2 + 2?"` (`--provider groq|openrouter` to use one provider, `--schema` for validated structured output, `--untrusted <file>` to attach a file as untrusted content, `--json` for machine-readable output, `--probe-openrouter` to find free OpenRouter models that answer with `data_collection: deny`). The LLM smoke tests (`-m network`) run only when `BUGPROOF_TEST_GROQ_API_KEY` / `BUGPROOF_TEST_OPENROUTER_API_KEY` are set. With the Groq key, Postgres and Docker, `uv run pytest tests/agent/test_agent_network.py -m network` runs the whole agent with real Groq on the seeded fixture `tests/agent/fixtures/seeded/`, expects its off-by-one bug to be confirmed and fixed, and prints the Markdown report (add `-s` to see it).
+Send a test prompt through the LLM layer (needs `BUGPROOF_GROQ_API_KEY` and/or `BUGPROOF_OPENROUTER_API_KEY` in `.env`): `uv run python -m app.llm "What is 2 + 2?"` (`--provider groq|openrouter` to use one provider, `--schema` for validated structured output, `--untrusted <file>` to attach a file as untrusted content, `--json` for machine-readable output, `--probe-openrouter` to find free OpenRouter models that answer with `data_collection: deny`). The LLM smoke tests (`-m network`) run only when `BUGPROOF_TEST_GROQ_API_KEY` / `BUGPROOF_TEST_OPENROUTER_API_KEY` are set. With the Groq key, Postgres and Docker, `uv run pytest tests/agent/test_agent_network.py -m network` runs the whole agent with real Groq on the seeded fixture `tests/agent/fixtures/seeded/`, expects its off-by-one bug to be confirmed and fixed, and prints the Markdown report (add `-s` to see it). `uv run pytest tests/publish/test_publish_network.py -m network` opens a draft PR on a throwaway repository, then closes it and deletes the branch. It runs only when `BUGPROOF_TEST_PUBLISH_TOKEN` and `BUGPROOF_TEST_PUBLISH_REPO` (`owner/name`) are set.

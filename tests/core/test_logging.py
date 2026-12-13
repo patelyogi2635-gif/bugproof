@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
+from app.core.config import Settings
 from app.core.logging import build_log_payload, get_request_id, setup_logging
 from app.core.middleware import choose_request_id
 
@@ -19,9 +20,9 @@ HEX_ID_LENGTH = 32
 @pytest.fixture
 def log_stream(app: FastAPI) -> Iterator[io.StringIO]:
     stream = io.StringIO()
-    setup_logging("INFO", stream)
+    setup_logging(Settings(_env_file=None, log_format="json"), stream)
     yield stream
-    setup_logging("INFO")
+    setup_logging(Settings(_env_file=None))
 
 
 def read_log_lines(stream: io.StringIO) -> list[dict[str, Any]]:

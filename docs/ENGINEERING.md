@@ -128,7 +128,7 @@ async with transaction(engine, settings) as conn:
 |---|---|
 | State graph | `AgentState` + `TRANSITIONS` + named node functions (`app/agent/controller.py`) |
 | Plain-code nodes vs agent nodes | ingest / map / baseline / scan / report / publish are code; hunt / triage / verify / fix are agents |
-| Tool whitelist | read_file, search_code, get_repo_map, get_findings, get_baseline as JSON actions, read-only, scoped to the repo |
+| Tool whitelist | read_file, search_code, get_repo_map, get_findings, get_baseline as native tools (JSON actions for models without tool support), arguments validated with Pydantic, read-only, scoped to the repo |
 | Structured output | Pydantic validation of every LLM answer, one repair turn on invalid output |
 | Evidence-first verification | cited file:line checked on the host, predicted actual value must appear in the failing test's output |
 | Bounded fan-out | `TaskGroup` + `Semaphore` over selected hypotheses; test runs serialized per session |

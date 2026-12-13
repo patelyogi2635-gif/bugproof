@@ -22,6 +22,13 @@ EXPECTED_MOVES = {
     (RunStatus.RUNNING, RunStatus.QUEUED),
     (RunStatus.RUNNING, RunStatus.DONE),
     (RunStatus.RUNNING, RunStatus.FAILED),
+    (RunStatus.RUNNING, RunStatus.AWAITING_APPROVAL),
+    (RunStatus.AWAITING_APPROVAL, RunStatus.PUBLISHING),
+    (RunStatus.AWAITING_APPROVAL, RunStatus.REJECTED),
+    (RunStatus.PUBLISHING, RunStatus.PUBLISHED),
+    (RunStatus.PUBLISHING, RunStatus.PUBLISH_FAILED),
+    (RunStatus.PUBLISH_FAILED, RunStatus.PUBLISHING),
+    (RunStatus.PUBLISH_FAILED, RunStatus.REJECTED),
 }
 
 

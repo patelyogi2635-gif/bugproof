@@ -14,6 +14,7 @@ READABLE_SUFFIXES = frozenset({".py", ".pyi", ".cfg", ".toml", ".ini", ".txt", "
 MIN_QUERY_CHARS = 2
 MAX_LINE_CHARS = 200
 TRUNCATED_NOTE = "\n[truncated]"
+TOOL_ERROR_PREFIX = "error: "
 
 
 def tool_error(message: str) -> str:
@@ -25,7 +26,19 @@ def tool_error(message: str) -> str:
     Returns:
         ``error: <message>``.
     """
-    return f"error: {message}"
+    return f"{TOOL_ERROR_PREFIX}{message}"
+
+
+def is_tool_error(text: str) -> bool:
+    """Tell whether a tool output is an error text.
+
+    Args:
+        text: Tool output.
+
+    Returns:
+        True for ``tool_error`` output.
+    """
+    return text.startswith(TOOL_ERROR_PREFIX)
 
 
 def cap_text(text: str, max_chars: int) -> str:

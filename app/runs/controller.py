@@ -22,7 +22,7 @@ from app.repomap.repository import get_cached_map
 from app.repos.controller import check_repo_tree, resolve_repo
 from app.runs.model import (
     ALLOWED_TRANSITIONS,
-    TERMINAL_STATUSES,
+    SETTLED_STATUSES,
     BaselineOut,
     EventType,
     FindingDetail,
@@ -453,7 +453,7 @@ async def stream_run_events(
                 after_seq = event.seq
                 last_sent = time.monotonic()
             drained = len(events) < settings.sse_batch_size
-            if status is None or (status in TERMINAL_STATUSES and drained):
+            if status is None or (status in SETTLED_STATUSES and drained):
                 return
             if not drained:
                 continue

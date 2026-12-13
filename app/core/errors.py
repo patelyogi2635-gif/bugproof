@@ -52,6 +52,13 @@ class ErrorCode(StrEnum):
     SCAN_NOT_READY = "scan_not_ready"
     FINDING_NOT_FOUND = "finding_not_found"
     REPORT_NOT_READY = "report_not_ready"
+    UNAUTHORIZED = "unauthorized"
+    PUBLISH_DISABLED = "publish_disabled"
+    REPO_NOT_ALLOWED = "repo_not_allowed"
+    PUBLISH_NO_ACCESS = "publish_no_access"
+    PUBLISH_CONFLICT = "publish_conflict"
+    NOTHING_TO_PUBLISH = "nothing_to_publish"
+    PUBLICATION_NOT_FOUND = "publication_not_found"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -87,6 +94,13 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.BASELINE_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.SCAN_NOT_READY: HTTPStatus.CONFLICT,
     ErrorCode.REPORT_NOT_READY: HTTPStatus.CONFLICT,
+    ErrorCode.UNAUTHORIZED: HTTPStatus.UNAUTHORIZED,
+    ErrorCode.PUBLISH_DISABLED: HTTPStatus.FORBIDDEN,
+    ErrorCode.REPO_NOT_ALLOWED: HTTPStatus.FORBIDDEN,
+    ErrorCode.PUBLISH_NO_ACCESS: HTTPStatus.FORBIDDEN,
+    ErrorCode.PUBLISH_CONFLICT: HTTPStatus.CONFLICT,
+    ErrorCode.NOTHING_TO_PUBLISH: HTTPStatus.CONFLICT,
+    ErrorCode.PUBLICATION_NOT_FOUND: HTTPStatus.NOT_FOUND,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

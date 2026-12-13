@@ -150,7 +150,7 @@ def test_findings_are_sorted_into_sections() -> None:
     assert fixed.observed == "[[1, 2], [3, 4]]" and fixed.evidence[0].cited_text == CITED["cited_text"]
     assert fixed.fix is not None and fixed.fix.suite is not None and fixed.fix.suite.ok
     assert report.baseline is not None and (report.baseline.passed, report.baseline.python) == (2, "3.13")
-    assert report.bugproof_version == "0.8.0"
+    assert report.bugproof_version == "0.9.0"
 
 
 def test_markdown_puts_evidence_test_failure_and_fix_next_to_each_bug() -> None:

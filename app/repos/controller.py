@@ -5,8 +5,9 @@ import re
 import shutil
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -41,6 +42,8 @@ GIT_ENV = {
 }
 GIT_SAFE_CONFIG = ["-c", "core.symlinks=false", "-c", "protocol.file.allow=never", "-c", "core.autocrlf=false"]
 DELETE_FUNCTIONS = (os.unlink, os.remove, os.rmdir)
+
+Sleeper = Callable[[float], Awaitable[None]]
 
 
 def is_valid_ref(ref: str) -> bool:
@@ -224,6 +227,73 @@ def should_retry(response: httpx.Response) -> bool:
     return response.status_code == 403 and parse_retry_after(response) is not None
 
 
+async def github_request(
+    client: httpx.AsyncClient,
+    method: str,
+    path: str,
+    repo: RepoRef,
+    settings: Settings,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    sleep: Sleeper = asyncio.sleep,
+) -> httpx.Response:
+    """Send a GitHub API request, retrying transient failures with exponential backoff, and return the final
+    response without judging it (the caller maps non-success statuses).
+
+    Retried: transport errors, 429, 5xx and a 403 with Retry-After (the secondary rate limit). The hourly (primary)
+    rate limit and a Retry-After longer than ``http_backoff_max_s`` fail at once. Only send a write here when
+    repeating it is safe (content-addressed objects, or a create whose "already exists" answer the caller handles).
+
+    Args:
+        client: GitHub API client.
+        method: HTTP method.
+        path: API path, for example /repos/owner/name.
+        repo: Repository being requested, used for errors and logs.
+        settings: Application settings (``http_max_retries``, ``http_backoff_*``).
+        headers: Extra request headers.
+        params: Query parameters.
+        json_body: JSON request body.
+        sleep: Sleep function (a fake clock in tests).
+
+    Returns:
+        The last response: a success, or a failure that is not transient or used up the retries.
+
+    Raises:
+        AppError: UPSTREAM_FAILED when GitHub cannot be reached; GITHUB_RATE_LIMITED for the primary limit or a long
+            Retry-After.
+    """
+    response: httpx.Response | None = None
+    for attempt in range(settings.http_max_retries + 1):
+        is_last = attempt == settings.http_max_retries
+        try:
+            response = await client.request(method, path, headers=headers, params=params, json=json_body)
+        except httpx.TransportError as exc:
+            logger.warning(
+                "github_transport_error",
+                extra={"repo": repo.full_name, "attempt": attempt, "error": type(exc).__name__},
+            )
+            if is_last:
+                raise AppError(ErrorCode.UPSTREAM_FAILED, "Could not reach GitHub", {"reason": "transport"}) from exc
+            await sleep(backoff_delay(attempt, settings))
+            continue
+        if response.is_success or is_last or not should_retry(response):
+            if is_primary_rate_limit(response):
+                raise rate_limited_error(response, repo, time.time())
+            return response
+        retry_after = parse_retry_after(response)
+        if retry_after is not None and retry_after > settings.http_backoff_max_s:
+            raise rate_limited_error(response, repo, time.time())
+        logger.warning(
+            "github_retry",
+            extra={"repo": repo.full_name, "attempt": attempt, "upstream_status": response.status_code},
+        )
+        await sleep(retry_after if retry_after is not None else backoff_delay(attempt, settings))
+    if response is None:
+        raise AppError(ErrorCode.UPSTREAM_FAILED, "GitHub API request failed")
+    return response
+
+
 async def github_get(
     client: httpx.AsyncClient,
     path: str,
@@ -232,10 +302,7 @@ async def github_get(
     headers: dict[str, str] | None = None,
     params: dict[str, str] | None = None,
 ) -> httpx.Response:
-    """GET a GitHub API path, retrying transient failures with exponential backoff.
-
-    The hourly (primary) rate limit fails at once, because its reset can be up to an hour away.
-    A Retry-After longer than ``http_backoff_max_s`` also fails at once instead of blocking the request.
+    """GET a GitHub API path, retrying transient failures with exponential backoff (``github_request``).
 
     Args:
         client: Shared GitHub API client.
@@ -251,32 +318,9 @@ async def github_get(
     Raises:
         AppError: REPO_NOT_FOUND, GITHUB_RATE_LIMITED or UPSTREAM_FAILED.
     """
-    for attempt in range(settings.http_max_retries + 1):
-        is_last = attempt == settings.http_max_retries
-        try:
-            response = await client.get(path, headers=headers, params=params)
-        except httpx.TransportError as exc:
-            logger.warning(
-                "github_transport_error",
-                extra={"repo": repo.full_name, "attempt": attempt, "error": type(exc).__name__},
-            )
-            if is_last:
-                raise AppError(ErrorCode.UPSTREAM_FAILED, "Could not reach GitHub", {"reason": "transport"}) from exc
-            await asyncio.sleep(backoff_delay(attempt, settings))
-            continue
-        if response.is_success:
-            return response
-        if is_last or not should_retry(response):
-            raise_for_github_error(response, repo)
-        retry_after = parse_retry_after(response)
-        if retry_after is not None and retry_after > settings.http_backoff_max_s:
-            raise rate_limited_error(response, repo, time.time())
-        logger.warning(
-            "github_retry",
-            extra={"repo": repo.full_name, "attempt": attempt, "upstream_status": response.status_code},
-        )
-        await asyncio.sleep(retry_after if retry_after is not None else backoff_delay(attempt, settings))
-    raise AppError(ErrorCode.UPSTREAM_FAILED, "GitHub API request failed")
+    response = await github_request(client, "GET", path, repo, settings, headers=headers, params=params)
+    raise_for_github_error(response, repo)
+    return response
 
 
 async def fetch_repo_metadata(client: httpx.AsyncClient, repo: RepoRef, settings: Settings) -> RepoMetadata:
