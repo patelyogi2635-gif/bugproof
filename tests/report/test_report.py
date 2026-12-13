@@ -150,7 +150,7 @@ def test_findings_are_sorted_into_sections() -> None:
     assert fixed.observed == "[[1, 2], [3, 4]]" and fixed.evidence[0].cited_text == CITED["cited_text"]
     assert fixed.fix is not None and fixed.fix.suite is not None and fixed.fix.suite.ok
     assert report.baseline is not None and (report.baseline.passed, report.baseline.python) == (2, "3.13")
-    assert report.bugproof_version == "0.9.0"
+    assert report.bugproof_version == "0.10.0"
 
 
 def test_markdown_puts_evidence_test_failure_and_fix_next_to_each_bug() -> None:
@@ -193,6 +193,24 @@ def test_a_flagged_fix_shows_its_review_warnings() -> None:
     assert report.counts.flagged_fixes == 1
     assert "> **Review:** this patch may special-case the test input." in text
     assert "**Review:** 1 fix(es) carry warnings" in text
+
+
+@pytest.mark.parametrize(
+    ("rationale", "expected"),
+    [
+        ("no item is dropped.", "no item is dropped. Full suite"),
+        ("no item is dropped", "no item is dropped. Full suite"),
+        ("does it work now?", "does it work now? Full suite"),
+        ("", "no rationale given. Full suite"),
+    ],
+)
+def test_the_fix_line_ends_its_rationale_with_one_period(rationale: str, expected: str) -> None:
+    text = render_report_markdown(
+        build_report(run_record(), baseline(), [fixed_row(rationale=rationale)], settings_with()), settings_with()
+    )
+
+    assert expected in text
+    assert ".. Full suite" not in text
 
 
 def test_no_confirmed_bug_is_said_plainly() -> None:

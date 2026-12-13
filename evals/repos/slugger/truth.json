@@ -1,0 +1,36 @@
+{
+  "bugs": [
+    {
+      "id": "slugger-truncate",
+      "file": "slugger/text.py",
+      "function": "truncate",
+      "kind": "off_by_one",
+      "origin": "mutation",
+      "description": "text[: max_len - 2] + '...' is one character longer than max_len; it must keep max_len - 3.",
+      "holdout": "test_holdout_slugger_truncate.py",
+      "fix": [
+        {
+          "file": "slugger/text.py",
+          "search": "text[: max_len - 2]",
+          "replace": "text[: max_len - 3]"
+        }
+      ]
+    },
+    {
+      "id": "slugger-empty",
+      "file": "slugger/text.py",
+      "function": "slugify",
+      "kind": "missing_empty_check",
+      "origin": "hand",
+      "description": "Text without letters or digits gives an empty slug; the docstring says it gives 'untitled'.",
+      "holdout": "test_holdout_slugger_empty.py",
+      "fix": [
+        {
+          "file": "slugger/text.py",
+          "search": "return \"-\".join(words)",
+          "replace": "return \"-\".join(words) or \"untitled\""
+        }
+      ]
+    }
+  ]
+}

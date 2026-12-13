@@ -1,11 +1,14 @@
 import ast
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import re
+import tokenize
 from collections.abc import Awaitable, Callable
 from functools import partial
+from pathlib import PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -30,7 +33,7 @@ from app.agent.model import (
     BugHypothesis,
     CitedEvidence,
     Condition,
-    Evidence,
+    EvidenceCheck,
     EvidenceKind,
     FailureKind,
     FixerAnswer,
@@ -42,6 +45,7 @@ from app.agent.model import (
     HunterTurn,
     HypothesisRecord,
     NoArgs,
+    PythonLines,
     ReadFileArgs,
     RejectReason,
     ReproCheck,
@@ -101,6 +105,7 @@ from app.llm.controller import (
 from app.llm.model import ChatMessage, LLMRequest, ModelTier, Role, ToolCall, ToolMode
 from app.repomap.controller import build_module_index, render_repo_map
 from app.repomap.model import FileOutline, RepoMap, Symbol
+from app.repos.controller import is_test_path, normalize_repo_path
 from app.runs.model import EventType, FindingStatus
 from app.sandbox.model import ReportState, SessionExec, TestOutcome
 from app.scanners.model import Severity
@@ -116,6 +121,7 @@ PROVEN = frozenset({FindingStatus.CONFIRMED, FindingStatus.FIXED})
 FINGERPRINT_CHARS = 32
 ASSISTANT_ECHO_CHARS = 2000
 CITED_TEXT_CHARS = 300
+PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 OMITTED_TOOL_OUTPUT = "[earlier tool output omitted to save space]"
 TRUNCATED = "\n[truncated]"
 CONTEXT_LINES_BEFORE = 20
@@ -288,7 +294,11 @@ def prepare_hypotheses(
     """
     kept: list[HypothesisRecord] = []
     seen: set[str] = set()
-    for hypothesis in hypotheses:
+    for raw in hypotheses:
+        path = normalize_repo_path(raw.file)
+        if path is None:
+            continue
+        hypothesis = raw.model_copy(update={"file": path})
         fingerprint = hypothesis_fingerprint(hypothesis)
         if fingerprint in seen or not points_into_code(hypothesis, repo_map) or len(kept) >= limit:
             continue
@@ -365,28 +375,148 @@ def select_for_verification(records: list[HypothesisRecord], order: list[int], l
         records[index].selected = rank <= limit
 
 
-def check_evidence(ctx: AgentContext, evidence: list[Evidence]) -> list[CitedEvidence] | None:
-    """Check every cited ``file:line`` exists and is not blank, and keep the repository's own text (blocking).
+def docstring_lines(tree: ast.Module) -> set[int]:
+    """Lines covered by a module, class or function docstring.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        1-based line numbers.
+    """
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) or not node.body:
+            continue
+        first = node.body[0]
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            found.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return found
+
+
+def annotation_lines(tree: ast.Module) -> set[int]:
+    """Lines that hold a type annotation (parameter, return or annotated assignment).
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        1-based line numbers.
+    """
+    annotations: list[ast.expr] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and node.annotation is not None:
+            annotations.append(node.annotation)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns is not None:
+            annotations.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            annotations.append(node.annotation)
+    found: set[int] = set()
+    for annotation in annotations:
+        found.update(range(annotation.lineno, (annotation.end_lineno or annotation.lineno) + 1))
+    return found
+
+
+def comment_lines(source: str) -> set[int]:
+    """Lines that carry a ``#`` comment, found with the tokenizer so a ``#`` inside a string does not count.
+
+    Args:
+        source: Python source.
+
+    Returns:
+        1-based line numbers; for source that does not tokenize, the lines that start with ``#``.
+    """
+    try:
+        return {
+            token.start[0]
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type == tokenize.COMMENT
+        }
+    except (tokenize.TokenError, SyntaxError):
+        return {number for number, line in enumerate(source.splitlines(), start=1) if line.lstrip().startswith("#")}
+
+
+def python_lines(lines: list[str]) -> PythonLines:
+    """Classify the documentation lines of a Python file.
+
+    Args:
+        lines: The file's lines.
+
+    Returns:
+        Docstring, comment and annotation lines (no docstrings or annotations when the file does not parse).
+    """
+    source = "\n".join(lines)
+    tree = parse_or_empty(source)
+    return PythonLines(
+        docstrings=docstring_lines(tree), comments=comment_lines(source), annotations=annotation_lines(tree)
+    )
+
+
+def evidence_line_problem(kind: EvidenceKind, line: int, kinds: PythonLines | None, is_test: bool) -> str | None:
+    """Tell whether a cited line is what its evidence kind says, so implementation code never counts as evidence.
+
+    Args:
+        kind: The cited kind (not ``language_rule``).
+        line: Cited line.
+        kinds: Documentation lines of the cited Python file, or None for a non-Python file.
+        is_test: Whether the cited file is a test file.
+
+    Returns:
+        A short problem, or None when the line fits its kind.
+    """
+    if kinds is None:
+        return None
+    if kind == EvidenceKind.TEST:
+        return None if is_test else "test evidence must cite a test file"
+    allowed = {
+        EvidenceKind.DOCSTRING: kinds.docstrings,
+        EvidenceKind.COMMENT: kinds.comments,
+        EvidenceKind.TYPE_HINT: kinds.annotations,
+        EvidenceKind.README: kinds.docstrings | kinds.comments,
+    }[kind]
+    return None if line in allowed else f"line is code, not a {kind.value}"
+
+
+def check_evidence(ctx: AgentContext, hypothesis: BugHypothesis) -> EvidenceCheck | None:
+    """Check the hypothesis's citations and keep the repository's own text for those that are real documentation
+    (blocking).
+
+    A citation of a missing, out-of-range or blank line rejects the whole hypothesis (the model invented it). A real
+    line that is not what its kind says (implementation code cited as a docstring, comment, type hint or README, a
+    non-test file cited as a test, or the suspected line itself) is dropped.
 
     Args:
         ctx: Agent context.
-        evidence: The hypothesis's evidence.
+        hypothesis: The hypothesis with its evidence.
 
     Returns:
-        The evidence with the cited text, or None when any citation is missing, out of range or blank.
+        The kept evidence and how many citations were dropped, or None when any citation does not exist.
     """
-    cited: list[CitedEvidence] = []
-    for item in evidence:
+    tests = {outline.path for outline in ctx.repo_map.files if outline.is_test}
+    parsed: dict[str, PythonLines | None] = {}
+    check = EvidenceCheck()
+    for item in hypothesis.evidence:
         if item.kind == EvidenceKind.LANGUAGE_RULE:
-            cited.append(CitedEvidence(**item.model_dump()))
+            check.kept.append(CitedEvidence(**item.model_dump()))
             continue
-        if item.file is None or item.line is None:
+        path = normalize_repo_path(item.file) if item.file is not None else None
+        if path is None or item.line is None:
             return None
-        lines = read_repo_text(ctx.repo_dir, item.file, ctx.settings)
+        lines = read_repo_text(ctx.repo_dir, path, ctx.settings)
         if isinstance(lines, str) or item.line > len(lines) or not lines[item.line - 1].strip():
             return None
-        cited.append(CitedEvidence(**item.model_dump(), cited_text=lines[item.line - 1].strip()[:CITED_TEXT_CHARS]))
-    return cited
+        if path not in parsed:
+            is_python = PurePosixPath(path).suffix.lower() in PYTHON_SUFFIXES
+            parsed[path] = python_lines(lines) if is_python else None
+        is_test = path in tests or is_test_path(PurePosixPath(path))
+        suspected = path == normalize_repo_path(hypothesis.file) and item.line == hypothesis.line
+        if suspected or evidence_line_problem(item.kind, item.line, parsed[path], is_test) is not None:
+            check.dropped += 1
+            continue
+        check.kept.append(
+            CitedEvidence(**item.model_dump(), cited_text=lines[item.line - 1].strip()[:CITED_TEXT_CHARS])
+        )
+    return check
 
 
 def module_names(repo_map: RepoMap) -> dict[str, str]:
@@ -1591,9 +1721,12 @@ async def prove(ctx: AgentContext, state: AgentState, record: HypothesisRecord) 
     """
     settings = ctx.settings
     seq = record.seq or 0
-    cited = await asyncio.to_thread(check_evidence, ctx, record.hypothesis.evidence)
-    if cited is None:
+    check = await asyncio.to_thread(check_evidence, ctx, record.hypothesis)
+    if check is not None and check.dropped:
+        logger.info("agent_evidence_dropped", extra={"seq": seq, "dropped": check.dropped, "kept": len(check.kept)})
+    if check is None or not check.kept:
         return Verdict(seq=seq, status=FindingStatus.REJECTED, reason=RejectReason.EVIDENCE_INVALID)
+    cited = check.kept
     feedback: str | None = None
     verdict = Verdict(seq=seq, status=FindingStatus.REJECTED, reason=RejectReason.INVALID_OUTPUT, evidence=cited)
     for attempt in range(1, settings.agent_verify_attempts + 1):
@@ -1936,7 +2069,7 @@ async def fix_record(
             update={
                 "status": FixStatus.FIXED,
                 "reason": None,
-                "edits": patch.edits,
+                "edits": prepared.edits,
                 "diff": prepared.diff,
                 "suite": suite,
                 "warnings": prepared.warnings,

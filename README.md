@@ -64,9 +64,42 @@ flowchart LR
     fix --> report
 ```
 
-The hunter reads the repo map, scanner leads and the test baseline (read-only tools only) and proposes hypotheses. Each one cites evidence (a docstring, type hint, test, comment or README line, or a Python language rule) and predicts what the buggy code actually returns or raises. The verifier writes a small pytest file and runs it against the original code in the sandbox container that ran the baseline. Before each run the repo is restored and scratch space is wiped, and after it the environment is checked for tampering. A finding is **confirmed** only when the test fails twice and its output shows the predicted actual value. Every other outcome is **rejected** with a reason (`unexpected_failure`, `collection_error`, `passes`, ...), and findings the budget did not reach stay **unverified**.
+The hunter reads the repo map, scanner leads and the test baseline (read-only tools only) and proposes hypotheses. Each one cites evidence (a docstring, type hint, test, comment or README line, or a Python language rule; the cited line must really be one, so implementation code, including the suspected line itself, never counts) and predicts what the buggy code actually returns or raises. The verifier writes a small pytest file and runs it against the original code in the sandbox container that ran the baseline. Before each run the repo is restored and scratch space is wiped, and after it the environment is checked for tampering. A finding is **confirmed** only when the test fails twice and its output shows the predicted actual value. Every other outcome is **rejected** with a reason (`unexpected_failure`, `collection_error`, `passes`, ...), and findings the budget did not reach stay **unverified**.
 
 The fixer then patches confirmed bugs one at a time with small search/replace edits that the host checks (allowed files, size caps, syntax) and applies. A fix is accepted only when the failing test now passes, earlier fixed bugs' tests still pass, and the repository's full suite has no new failures with every test that passed in the baseline still passing. It gets three attempts, each seeing why the last one failed. A patch that tries to detect the test run is refused; a patch that compares inputs with the test's own values or hardcodes its expected result is accepted but flagged for review. The report (`GET /runs/<id>/report`, or `?format=markdown`) shows each confirmed bug with its evidence, failing test, failure and patch side by side, then rejected hypotheses and unverified suggestions. See `docs/ARCHITECTURE.md` and decisions 114-139.
+
+## Evals: does it find seeded bugs?
+
+`evals/repos/` holds a small benchmark: 5 tiny Python packages with 8 seeded bugs (off-by-one, wrong comparison, missing None or empty check, wrong default, swapped arguments; 4 written by hand, 4 mutmut-style mutations applied by hand) and 1 clean package with no bug, to count false confirms. Each package's own tests pass with the bug in place. Next to each package, `truth.json` names every bug (file, function, description, reference fix), and `holdout/` holds one hidden test per bug with different inputs. Neither is copied into the run, so the agent never sees them.
+
+`uv run python -m evals.run` runs the real pipeline (worker, sandbox, static scan, real Groq) on each package, one at a time, and scores the stored results:
+
+- **Matching rule:** a confirmed finding matches a seeded bug when it is in the same file and the same function. The function is worked out from the finding's line through the repo map, not taken from the name the model gave.
+- **Recall:** seeded bugs confirmed / seeded bugs.
+- **Precision (test-verified):** matching confirmed findings / confirmed findings. It is shown raw, and with your labels for unmatched findings (`evals/results/labels.json`: `"repo:file:function": "false_confirm" | "real_unseeded_bug"`).
+- **LLM-only precision:** hypotheses that match a seeded bug / all hypotheses the hunter proposed. The gap to test-verified precision is what the verifier filters out.
+- **False confirms:** confirmed findings on the clean package.
+- **Fix rate:** confirmed findings with an accepted fix / confirmed findings.
+- **Holdout:** every accepted fix is replayed on a fresh copy and must pass the hidden test. One that fails was special-cased to the repro's input.
+- **Regressions:** the package's own tests that fail after the fixes.
+- **Cost:** LLM calls and tokens per run from `llm_calls`, plus wall time.
+
+```powershell
+uv run python -m evals.run                   # every repo once; run it again to resume
+uv run python -m evals.run --repeat 3        # 3 fresh runs per repo: mean and min-max
+uv run python -m evals.run --repo money      # one repo (repeatable)
+uv run python -m evals.run --fresh           # rerun repetitions that are already done
+```
+
+It needs Postgres, Docker, the sandbox image, the egress proxy and `BUGPROOF_GROQ_API_KEY`. Stop other workers first: the eval refuses to start while other runs are queued or running. Publishing is always off. Each finished repetition is stored in `evals/results/runs/<repo>-<n>.json`. A repetition stored as `done` is skipped on the next start, so a run stopped by Ctrl+C or by Groq's daily token limit continues where it stopped. Failed and timed-out repetitions run again. The results are written to `evals/results/results.json` (with the model names, BugProof version, git commit and date) and `evals/results/results.md` (the tables below, plus every unmatched confirmed finding with its repro test for manual review). CI runs the same harness with a scripted fake LLM (`tests/evals/test_harness.py`) and checks the benchmark itself in the sandbox (`tests/evals/test_benchmark_docker.py`); the real eval is never part of CI.
+
+**Results:** not run yet. Paste the headline table from `evals/results/results.md` here after `uv run python -m evals.run --repeat 3`.
+
+**Known limits:**
+
+- The benchmark is tiny (8 bugs in 6 packages) and every run uses one model family (Groq's gpt-oss), so the numbers show that the verifier works, not how BugProof does on real projects.
+- BugProof only confirms bugs whose intended behavior is written down: a docstring, comment, type hint, existing test or docs. This is by design of the evidence rule. An undocumented bug is never confirmed, however obvious it is.
+- Matching by file and function can credit a finding that names the right function for the wrong reason. The unmatched list and labels cover the other direction.
 
 ## Tests
 

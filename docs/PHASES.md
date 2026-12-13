@@ -51,6 +51,25 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
   - Every tool-loop turn logs its actions and paths.
   - Next: the user reruns the network test and the demo.
 - Readable log format, 2026-12-13 (same branch, decision 158): `BUGPROOF_LOG_FORMAT` = `text` (default) or `json` (CI). Same event names and fields in both, escaped and capped text values, tracebacks on prefixed lines, uvicorn's lines in the same format.
+- Phase 8 merged as PR #10 (with the agent fix and the readable log format).
+- Phase 9 planned and approved on 2026-12-13 (trimmed, decisions 159-169), with the user's additions: `--repeat N` with mean and min-max, an unmatched-findings list with `labels.json`, and metadata in `results.json`.
+- Phase 9 built on 2026-12-13 (branch `phase-9-evals`):
+  - `evals/` (model, controller, repository, `run.py` CLI): benchmark loading, matching through the repo-map outline, metrics, pooling and spread, labels, Markdown, resumable per (repo, repetition) runs, holdout and regression check in a fresh sandbox, queue guard, timeout and Ctrl+C handling.
+  - Benchmark `evals/repos/`: 5 packages with 8 seeded bugs (4 hand-written, 4 hand-applied mutations), plus the clean `cleanstats` package. Each has `truth.json` and hidden holdout tests.
+  - Settings `eval_repo_timeout_s` and `eval_poll_interval_s`.
+  - Evidence kind check (code-line evidence dropped, suspected line never counts, nothing left means `evidence_invalid`); hunter prompt line; one period in the report's fix line.
+  - Version 0.10.0. README eval section, ARCHITECTURE notes, decisions 159-169.
+  - Tests: `tests/evals/test_metrics.py` (pure), `test_benchmark_docker.py` (benchmark self-check in the sandbox), `test_harness.py` (fake-LLM harness with db + docker; timeout and interrupt paths); evidence tests in `tests/agent/test_checks.py` and `test_agent_flow.py`; fix-line tests in `tests/report/test_report.py`.
+  - Local gate: see the Phase 9 report.
+  - Next: the user runs `uv lock`, the real eval (`uv run python -m evals.run --repeat 3`), pastes the headline into the README, labels unmatched findings if any, and pushes; CI green; merge; tag v0.10.0.
+- Phase 9 CI fix on 2026-12-13 (decision 170): the Linux job failed `test_each_kind_must_match_its_line[evidence9-False]` because a backslash evidence path meant different files per OS. All LLM-given paths now go through `normalize_repo_path` (evidence, read_file, hypothesis file, fix edits, eval matching), with cross-OS tests in `tests/repos/test_repo_paths.py`, `tests/agent/test_checks.py`, `test_tools.py` and `test_fixes.py`. Checked on Linux in a throwaway `python:3.13-slim` container.
+- Known gaps after Phase 9:
+  - The benchmark is tiny (8 bugs) and uses one model family, so the numbers show that the verifier works, not real-world recall.
+  - Only documented bugs can be confirmed (evidence rule).
+  - Matching by file and function can credit a right-function, wrong-reason finding.
+  - The eval worker shares the normal queue, so other workers must be stopped (it refuses to start otherwise).
+  - Groq's daily token limit can stop a `--repeat 3` run part-way (resume the next day).
+  - Evidence kinds for non-Python files are not checked.
 - Known gaps after Phase 8:
   - Approval uses one shared token, not per-user auth (Phase 10). The API and the worker read the same `.env`, so the API process also holds the publish token in memory, though it never uses it; split env per process at deploy.
   - Fine-grained PAT, not a GitHub App.
@@ -79,8 +98,8 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
 | 5 | Static scan | `app/scanners/`: ruff + bandit in their own no-network container, hostile-output parsing, normalized into unverified findings (migration 0004), scan step + events, `GET /runs/{id}/findings` | Fixture with planted issues gives exactly the expected findings; parsers survive malformed and huge output; one `docker` + `db` end-to-end run stores them | done (PR #7, v0.6.0) |
 | 6 | LLM layer | `app/llm/`: thin httpx client, fallback chain (Groq -> OpenRouter free; Gemini free excluded), rate limiter, circuit breaker, token budget, Pydantic-validated structured output, retries, `llm_calls` table, dev CLI | Fake LLM tests: normal case, 429 triggers fallback, invalid JSON triggers retry then clean failure | done (PR #8) |
 | 7 | Agent graph | `app/agent/`: plain async graph (named nodes + `TRANSITIONS` table) hunt -> triage (small model) -> verify (bounded fan-out, repro tests in the kept baseline container with full reset and tamper check) -> fix (7b, max 3 tries) -> report; read-only JSON-action tools scoped to the repo; evidence + predicted-actual confirmation; fenced Postgres checkpoints with resume; approval before publish is a run status (Phase 8) | Scripted fake-LLM tests are fully reproducible; a wrong-expectation repro is rejected; a hostile repro leaves nothing for the next exec; then a real end-to-end run confirms (7a) and fixes (7b) a seeded bug | done (PR #9) |
-| 8 | Publish | `app/publish/`: approval statuses + approve/reject (approval token), `publications` queue (migration 0008), Git Data API writes (blobs, tree, deterministic commit, `bugproof/<run-id>` ref, draft PR with the escaped report), paced writes, fine-grained PAT (GitHub App later) | MockTransport GitHub tests (normal, no access, branch exists, rate limits, idempotent retry, not allowlisted, disabled); DB tests for approve/reject, concurrency, queue and sweeper; real draft PR on the user's own throwaway repo; never touches main | built, waiting for CI |
-| 9 | Evals + observability | `evals/`: seeded-bug benchmark (10-15 small Python repos, bugs via mutmut + hand-written), metrics (recall, precision, fix rate, regressions, tokens, time); Langfuse self-hosted; small eval job in CI | Metrics table in README, including LLM-only vs test-verified precision | todo |
+| 8 | Publish | `app/publish/`: approval statuses + approve/reject (approval token), `publications` queue (migration 0008), Git Data API writes (blobs, tree, deterministic commit, `bugproof/<run-id>` ref, draft PR with the escaped report), paced writes, fine-grained PAT (GitHub App later) | MockTransport GitHub tests (normal, no access, branch exists, rate limits, idempotent retry, not allowlisted, disabled); DB tests for approve/reject, concurrency, queue and sweeper; real draft PR on the user's own throwaway repo; never touches main | done (PR #10) |
+| 9 | Evals + observability | `evals/`: seeded-bug benchmark (5 small repos with 8 bugs, hand-written + hand-applied mutations, 1 clean repo), hidden holdout tests, resumable real-LLM runner with `--repeat`, metrics (recall, precision raw and labeled, LLM-only precision, false confirms, fix rate, holdout, regressions, calls, tokens, time); `llm_calls` instead of Langfuse; fake-LLM harness test in CI; evidence kind check | Metrics table in README, including LLM-only vs test-verified precision | built, waiting for the real eval run and CI |
 | 10 | UI + deploy | React + Vite UI on Netlify, auth, live progress, API deploy, worker on a VM with Docker, demo video | A stranger can use the live link | todo |
 
 ## Testing approach

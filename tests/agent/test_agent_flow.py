@@ -269,6 +269,19 @@ async def test_bad_evidence_is_rejected_without_an_llm_call() -> None:
     assert len(fake.requests) == 1
 
 
+async def test_code_line_evidence_alone_is_rejected_without_an_llm_call() -> None:
+    memory = MemoryStore()
+    code = hypothesis_with(
+        evidence=[{"kind": "docstring", "file": "seeded/chunks.py", "line": 15, "explanation": "the code says so"}]
+    )
+    ctx, fake = build_context({GROQ_HOST: replies(hunt_answer(code))}, scripted_runner({}, []), memory)
+
+    await start(ctx)
+
+    assert memory.verdicts[0].reason == RejectReason.EVIDENCE_INVALID
+    assert len(fake.requests) == 1
+
+
 async def test_token_budget_stops_before_any_call() -> None:
     memory = MemoryStore()
     ctx, fake = build_context({}, scripted_runner({}, []), memory, budget_limit=1000)

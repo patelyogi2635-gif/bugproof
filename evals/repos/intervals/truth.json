@@ -1,0 +1,20 @@
+{
+  "bugs": [
+    {
+      "id": "intervals-overlaps",
+      "file": "intervals/ranges.py",
+      "function": "overlaps",
+      "kind": "wrong_comparison",
+      "origin": "mutation",
+      "description": "Strict < misses intervals that touch at an end point; closed intervals need <=.",
+      "holdout": "test_holdout_intervals_overlaps.py",
+      "fix": [
+        {
+          "file": "intervals/ranges.py",
+          "search": "return a_start < b_end and b_start < a_end",
+          "replace": "return a_start <= b_end and b_start <= a_end"
+        }
+      ]
+    }
+  ]
+}

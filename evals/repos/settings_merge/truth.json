@@ -1,0 +1,20 @@
+{
+  "bugs": [
+    {
+      "id": "settings-merge-default",
+      "file": "settings_merge/merge.py",
+      "function": "merge_settings",
+      "kind": "wrong_default",
+      "origin": "hand",
+      "description": "keep_none defaults to True, so a None override erases the base value; the docs say it is skipped by default.",
+      "holdout": "test_holdout_settings_merge_default.py",
+      "fix": [
+        {
+          "file": "settings_merge/merge.py",
+          "search": "keep_none: bool = True) -> dict:",
+          "replace": "keep_none: bool = False) -> dict:"
+        }
+      ]
+    }
+  ]
+}

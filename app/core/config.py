@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "BugProof"
-    app_version: str = "0.9.0"
+    app_version: str = "0.10.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_format: Literal["text", "json"] = "text"
     log_value_max_chars: int = Field(default=300, ge=20, le=10_000)
@@ -317,6 +317,8 @@ class Settings(BaseSettings):
     publish_max_file_bytes: int = Field(default=1024 * 1024, ge=1024)
     publish_reject_reason_max_chars: int = Field(default=500, ge=1, le=5000)
     publish_upstream_message_max_chars: int = Field(default=200, ge=20, le=2000)
+    eval_repo_timeout_s: float = Field(default=3600.0, gt=0)
+    eval_poll_interval_s: float = Field(default=2.0, gt=0)
 
     @model_validator(mode="after")
     def check_timeout_order(self) -> "Settings":

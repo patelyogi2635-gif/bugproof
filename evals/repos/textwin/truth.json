@@ -1,0 +1,36 @@
+{
+  "bugs": [
+    {
+      "id": "textwin-windows",
+      "file": "textwin/windows.py",
+      "function": "sliding_windows",
+      "kind": "off_by_one",
+      "origin": "mutation",
+      "description": "range(len(items) - width) misses the last window; it must be len(items) - width + 1.",
+      "holdout": "test_holdout_textwin_windows.py",
+      "fix": [
+        {
+          "file": "textwin/windows.py",
+          "search": "range(len(items) - width)]",
+          "replace": "range(len(items) - width + 1)]"
+        }
+      ]
+    },
+    {
+      "id": "textwin-word-count",
+      "file": "textwin/text.py",
+      "function": "word_count",
+      "kind": "missing_none_check",
+      "origin": "hand",
+      "description": "word_count(None) raises AttributeError; the docstring says None counts as 0 words.",
+      "holdout": "test_holdout_textwin_word_count.py",
+      "fix": [
+        {
+          "file": "textwin/text.py",
+          "search": "    return len(text.split())",
+          "replace": "    if text is None:\n        return 0\n    return len(text.split())"
+        }
+      ]
+    }
+  ]
+}

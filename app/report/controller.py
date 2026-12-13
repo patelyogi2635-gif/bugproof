@@ -351,6 +351,20 @@ def evidence_lines(bug: ReportBug) -> list[str]:
     return items
 
 
+def sentence(text: str) -> str:
+    """Escape text as Markdown and end it with exactly one closing mark.
+
+    Args:
+        text: Untrusted text that may or may not end with ``.``, ``!`` or ``?``.
+
+    Returns:
+        Escaped Markdown ending with a period unless the text already ends with closing punctuation.
+    """
+    trimmed = flat_text(text, TEXT_CHARS)
+    escaped = md_text(trimmed)
+    return escaped if trimmed.endswith((".", "!", "?")) else f"{escaped}."
+
+
 def fix_text(bug: ReportBug, settings: Settings, agent: AgentSummary | None) -> str:
     """Render the fix part of a bug: the accepted patch with its checks, or why there is none.
 
@@ -381,7 +395,7 @@ def fix_text(bug: ReportBug, settings: Settings, agent: AgentSummary | None) -> 
         if suite
         else ""
     )
-    parts = [f"**Fix** (attempt {fix.attempts}): {md_text(fix.rationale or '')}.{checks}"]
+    parts = [f"**Fix** (attempt {fix.attempts}): {sentence(fix.rationale or 'no rationale given')}{checks}"]
     if fix.warnings:
         warnings = "\n".join(f"> - {md_text(warning)}" for warning in fix.warnings)
         parts.append(f"> **Review:** this patch may special-case the test input.\n{warnings}")

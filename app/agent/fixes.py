@@ -11,7 +11,7 @@ from app.agent.prompts import REPRO_PREFIX
 from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode
 from app.repomap.model import RepoMap
-from app.repos.controller import is_test_path, resolve_inside_repo
+from app.repos.controller import is_test_path, normalize_repo_path, resolve_inside_repo
 from app.sandbox.controller import safe_session_path
 from app.sandbox.model import ReportState, SandboxReport, SessionExec, TestCaseResult, TestOutcome
 
@@ -392,6 +392,26 @@ def special_case_warnings(before: ast.AST, after: ast.AST, repro: ast.AST) -> li
     return warnings
 
 
+def normalize_patch(patch: FixPatch) -> tuple[FixPatch, list[str]]:
+    """Normalize every edit's file path with ``normalize_repo_path``, so the patch reads the same on every OS.
+
+    Args:
+        patch: The fixer's patch.
+
+    Returns:
+        The patch with normalized paths, and a problem for each path that is not a plain repository path.
+    """
+    edits: list[CodeEdit] = []
+    problems: list[str] = []
+    for edit in patch.edits:
+        path = normalize_repo_path(edit.file)
+        if path is None:
+            problems.append(f"{shorten_text(edit.file)}: not an allowed source path")
+            continue
+        edits.append(edit.model_copy(update={"file": path}))
+    return patch.model_copy(update={"edits": edits or patch.edits}), problems
+
+
 def prepare_patch(
     repo_dir: Path, repo_map: RepoMap, current: dict[str, str], patch: FixPatch, repro_code: str, settings: Settings
 ) -> PreparedPatch:
@@ -413,7 +433,8 @@ def prepare_patch(
     Returns:
         The changed files with their diff and warnings, or the problems that refused the patch.
     """
-    problems = edit_problems(patch, settings)
+    patch, problems = normalize_patch(patch)
+    problems += edit_problems(patch, settings)
     paths = list(dict.fromkeys(edit.file for edit in patch.edits))
     if not problems:
         problems = [problem for path in paths if (problem := patch_path_problem(path, repo_map)) is not None]
@@ -460,7 +481,7 @@ def prepare_patch(
     if problems:
         return PreparedPatch(problems=problems, diff=diff, changed_lines=changed_lines)
     files = {path: texts[path].replace("\n", "\r\n") if crlf[path] else texts[path] for path in changed}
-    return PreparedPatch(files=files, diff=diff, changed_lines=changed_lines, warnings=warnings)
+    return PreparedPatch(files=files, edits=patch.edits, diff=diff, changed_lines=changed_lines, warnings=warnings)
 
 
 def rebuild_applied(repo_dir: Path, repo_map: RepoMap, fixes: list[FixResult], settings: Settings) -> dict[str, str]:

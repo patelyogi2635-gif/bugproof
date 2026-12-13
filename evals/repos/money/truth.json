@@ -1,0 +1,36 @@
+{
+  "bugs": [
+    {
+      "id": "money-discount",
+      "file": "money/percent.py",
+      "function": "discount_percent",
+      "kind": "swapped_arguments",
+      "origin": "hand",
+      "description": "percent_of gets (price, price - sale_price) instead of (price - sale_price, price).",
+      "holdout": "test_holdout_money_discount.py",
+      "fix": [
+        {
+          "file": "money/percent.py",
+          "search": "return percent_of(price, price - sale_price)",
+          "replace": "return percent_of(price - sale_price, price)"
+        }
+      ]
+    },
+    {
+      "id": "money-round",
+      "file": "money/rounding.py",
+      "function": "round_to_step",
+      "kind": "wrong_comparison",
+      "origin": "mutation",
+      "description": "remainder > step / 2 rounds an exact half down; the docstring says halfway rounds up (>=).",
+      "holdout": "test_holdout_money_round.py",
+      "fix": [
+        {
+          "file": "money/rounding.py",
+          "search": "if remainder > step / 2:",
+          "replace": "if remainder >= step / 2:"
+        }
+      ]
+    }
+  ]
+}
