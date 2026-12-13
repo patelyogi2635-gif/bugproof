@@ -101,6 +101,9 @@ def test_settings_ignore_a_dotenv_in_the_working_directory(monkeypatch: pytest.M
         ({"session_exec_timeout_s": 300.0, "sandbox_test_timeout_s": 300.0}, "session_exec_timeout_s"),
         ({"llm_groq_small_model": "openai/gpt-oss-120b"}, "llm_groq_small_model must differ"),
         ({"llm_groq_small_tpm": 1000}, "llm_groq_small_tpm"),
+        ({"llm_openrouter_tiers": []}, "llm_openrouter_tiers"),
+        ({"llm_openrouter_tiers": ["small", "small"]}, "llm_openrouter_tiers"),
+        ({"agent_hunt_map_tokens": 2000, "agent_hunt_source_tokens": 3000}, "agent_hunt_source_tokens"),
     ],
 )
 def test_agent_and_routing_limits_are_checked(overrides: dict, message: str) -> None:
@@ -139,7 +142,7 @@ def test_default_fix_limits() -> None:
     assert (settings.agent_fix_timeout_s, settings.agent_fix_max_diff_lines, settings.app_version) == (
         600.0,
         80,
-        "0.8.0",
+        "0.9.0",
     )
 
 

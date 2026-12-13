@@ -116,7 +116,7 @@ async def test_long_server_retry_after_falls_back_at_once() -> None:
     assert fake.clock.sleeps == []
 
 
-async def test_timeouts_retry_then_fall_back_and_charge_the_prompt() -> None:
+async def test_a_timeout_is_retried_once_per_model_then_falls_back_and_charges_the_prompt() -> None:
     timeout = httpx.ReadTimeout("slow")
     fake = fake_llm({GROQ_HOST: [timeout, timeout, timeout], OPENROUTER_HOST: [chat_reply("ok", usage=False)]})
     request = user_request()
@@ -126,10 +126,25 @@ async def test_timeouts_retry_then_fall_back_and_charge_the_prompt() -> None:
     result = await complete(fake.runtime, request, budget)
 
     assert result.provider == ProviderName.OPENROUTER
-    assert result.attempts == 4
-    assert statuses(fake.records) == ["timeout", "timeout", "timeout", "ok"]
-    assert budget.used == 3 * prompt + (prompt + 2000)
+    assert result.attempts == 3
+    assert statuses(fake.records) == ["timeout", "timeout", "ok"]
+    assert budget.used == 2 * prompt + (prompt + 2000)
     assert fake.records[0].charged_tokens == prompt
+    assert len(fake.script[GROQ_HOST]) == 1
+
+
+async def test_timeout_retries_can_be_turned_off_while_server_errors_still_retry() -> None:
+    timeout = httpx.ReadTimeout("slow")
+    settings = llm_settings(llm_max_timeout_retries=0)
+    fake = fake_llm(
+        {GROQ_HOST: [error_reply(503), timeout, chat_reply("late")], OPENROUTER_HOST: [chat_reply("fallback")]},
+        settings,
+    )
+
+    result = await complete(fake.runtime, user_request(), budget_for())
+
+    assert result.content == "fallback"
+    assert statuses(fake.records) == ["upstream_error", "timeout", "ok"]
 
 
 async def test_whole_call_timeout_stops_a_hanging_provider() -> None:

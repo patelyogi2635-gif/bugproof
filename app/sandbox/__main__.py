@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: give the folder of a checked-out repository", file=sys.stderr)
         return EXIT_USAGE
     settings = Settings()
-    setup_logging(settings.log_level)
+    setup_logging(settings)
     try:
         return asyncio.run(run_cli(args, settings))
     except AppError as exc:

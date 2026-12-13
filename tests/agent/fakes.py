@@ -278,7 +278,8 @@ def scripted_runner(outcomes: dict[str, SessionExec], calls: list[str]) -> Runne
 
 
 def agent_settings(**overrides: Any) -> Settings:
-    """LLM test settings plus small agent limits; the fixer is off unless a test turns it on.
+    """LLM test settings plus small agent limits; the fixer is off unless a test turns it on, and Groq uses JSON
+    actions unless a test turns native tools on (``native_settings``).
 
     Args:
         **overrides: Setting overrides.
@@ -286,7 +287,9 @@ def agent_settings(**overrides: Any) -> Settings:
     Returns:
         Settings.
     """
-    return llm_settings(**{"agent_llm_concurrency": 1, "agent_fix_enabled": False, **overrides})
+    return llm_settings(
+        **{"agent_llm_concurrency": 1, "agent_fix_enabled": False, "llm_groq_native_tools": False, **overrides}
+    )
 
 
 def network_test_settings(tmp_path: Path, groq_key: str) -> Settings:

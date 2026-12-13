@@ -50,6 +50,7 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 - Do NOT use `asyncio.create_subprocess_exec`: it raises NotImplementedError on Windows under `uvicorn --reload`. Use `subprocess.run` inside `asyncio.to_thread`.
 - Bound parallel work with semaphores or worker `max_jobs`.
 - Structured logs with `request_id` / `run_id` from contextvars. Never log tokens, API keys, full prompts or user code.
+- Log an event name as the message and the data as `extra=` fields (`logger.info("worker_started", extra={...})`). `BUGPROOF_LOG_FORMAT` picks the output: `text` (default, one readable line per event for local dev) or `json` (CI and deployments); both carry the same event names and fields.
 
 ## Commands (PowerShell, from repo root)
 - Install: `uv sync`

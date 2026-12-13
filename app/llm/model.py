@@ -26,6 +26,13 @@ class Role(StrEnum):
     SYSTEM = "system"
     USER = "user"
     ASSISTANT = "assistant"
+    TOOL = "tool"
+
+
+class ToolMode(StrEnum):
+    ANY = "any"
+    NATIVE = "native"
+    JSON_ACTIONS = "json_actions"
 
 
 class CallStatus(StrEnum):
@@ -52,11 +59,26 @@ class ProviderConfig(BaseModel):
     json_schema: bool
     reasoning_effort: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    native_tools: bool = False
+    tiers: frozenset[ModelTier] = frozenset(ModelTier)
+
+
+class ToolFunction(BaseModel):
+    name: str = Field(max_length=200)
+    arguments: str = ""
+
+
+class ToolCall(BaseModel):
+    id: str = Field(max_length=200)
+    type: str = "function"
+    function: ToolFunction
 
 
 class ChatMessage(BaseModel):
     role: Role
-    content: str
+    content: str = ""
+    tool_calls: list[ToolCall] | None = None
+    tool_call_id: str | None = Field(default=None, max_length=200)
 
 
 class LLMRequest(BaseModel):
@@ -66,6 +88,8 @@ class LLMRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float = Field(default=0.0, ge=0, le=2)
     tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    tool_mode: ToolMode = ToolMode.ANY
     response_schema: dict[str, Any] | None = None
     response_schema_name: str = Field(default="response", pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -150,6 +174,7 @@ class AttemptOutcome(BaseModel):
     remaining_tokens: int | None = None
     latency_ms: int = 0
     error_message: str | None = None
+    failed_generation: str | None = Field(default=None, repr=False)
 
 
 class ProviderFailure(BaseModel):

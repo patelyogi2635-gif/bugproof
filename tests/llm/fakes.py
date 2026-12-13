@@ -127,7 +127,8 @@ def scripted_transport(script: dict[str, list[Reply]], requests: list[httpx.Requ
 
 
 def llm_settings(**overrides: Any) -> Settings:
-    """Settings with fake keys for both providers and, unless overridden, no small Groq model.
+    """Settings with fake keys for both providers and, unless overridden, no small Groq model; OpenRouter serves
+    every tier here so fallback tests reach it (production default: small steps only).
 
     Args:
         **overrides: Setting overrides; pass ``llm_groq_small_model=GROQ_SMALL_MODEL`` for the two-model chain.
@@ -139,6 +140,7 @@ def llm_settings(**overrides: Any) -> Settings:
         "groq_api_key": GROQ_KEY,
         "openrouter_api_key": OPENROUTER_KEY,
         "llm_groq_small_model": None,
+        "llm_openrouter_tiers": ("main", "small"),
         **overrides,
     }
     return Settings(_env_file=None, **values)

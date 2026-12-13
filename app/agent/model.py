@@ -263,6 +263,46 @@ def check_action_fields[T: HunterTurn | VerifierTurn | FixerTurn](turn: T, final
     return turn
 
 
+class ReadFileArgs(BaseModel):
+    path: str = Field(min_length=1, max_length=SHORT_TEXT, description="Repository-relative path, e.g. pkg/mod.py.")
+    start_line: int | None = Field(default=None, ge=1, description="First line to show; 1 when omitted.")
+    end_line: int | None = Field(default=None, ge=1, description="Last line to show.")
+
+
+class SearchCodeArgs(BaseModel):
+    query: str = Field(min_length=1, max_length=100, description="Literal text to find, not a regex.")
+
+
+class NoArgs(BaseModel):
+    pass
+
+
+class HunterAnswer(BaseModel):
+    hypotheses: list[BugHypothesis] = Field(description="Suspected bugs, best first; empty when nothing solid.")
+
+
+class VerifierAnswer(BaseModel):
+    repro: ReproTest
+
+
+class FixerAnswer(BaseModel):
+    patch: FixPatch
+
+
+class ToolRequest(BaseModel):
+    action: ToolAction
+    path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    query: str | None = None
+
+
+class ToolStats(BaseModel):
+    calls: int = Field(default=0, ge=0)
+    files_read: list[str] = Field(default_factory=list)
+    source_in_prompt: bool = False
+
+
 class TriageItem(BaseModel):
     index: int = Field(ge=0, description="Index of the hypothesis in the list.")
     score: int = Field(ge=0, le=10, description="0-10: how likely it is a real bug that one small test can show.")
