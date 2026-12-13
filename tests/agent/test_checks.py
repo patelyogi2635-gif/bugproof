@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.controller import check_evidence, module_names, static_problems
+from app.agent.controller import check_evidence, module_names, prepare_hypotheses, static_problems
 from app.agent.model import BugHypothesis, Evidence
 from app.core.config import Settings
 from app.repomap.model import RepoMap
@@ -218,6 +218,49 @@ def test_each_kind_must_match_its_line(tmp_path: Path, evidence: dict, kept: boo
     check = check_evidence(area_context(tmp_path), with_evidence(evidence, hypothesis=AREA_BUG))
 
     assert check is not None and (len(check.kept), check.dropped) == ((1, 0) if kept else (0, 1))
+
+
+def test_a_backslash_evidence_path_is_read_like_a_slash_path(tmp_path: Path) -> None:
+    check = check_evidence(
+        area_context(tmp_path), with_evidence(cite("docstring", 2, "pkg\\area.py"), hypothesis=AREA_BUG)
+    )
+
+    assert check is not None and check.dropped == 0
+    assert check.kept[0].cited_text == '"""Return the area of a rectangle."""'
+
+
+def test_the_suspected_line_is_dropped_whatever_slashes_the_hypothesis_uses(tmp_path: Path) -> None:
+    hypothesis = AREA_BUG.model_copy(update={"file": "pkg\\area.py", "line": 2})
+
+    check = check_evidence(
+        area_context(tmp_path), with_evidence(cite("docstring", 2, "./pkg/area.py"), hypothesis=hypothesis)
+    )
+
+    assert check is not None and (check.kept, check.dropped) == ([], 1)
+
+
+@pytest.mark.parametrize("path", ["C:\\x", "/etc/passwd", "..\\x", "pkg\\..\\..\\x.py", "C:pkg\\area.py"])
+def test_unsafe_evidence_paths_reject_the_hypothesis(tmp_path: Path, path: str) -> None:
+    assert (
+        check_evidence(area_context(tmp_path), with_evidence(cite("docstring", 2, path), hypothesis=AREA_BUG)) is None
+    )
+
+
+def test_hypothesis_paths_are_normalized_before_they_are_kept() -> None:
+    records, dropped = prepare_hypotheses(
+        [
+            CHUNK.model_copy(update={"file": "seeded\\chunks.py"}),
+            CHUNK.model_copy(update={"file": "./seeded/chunks.py"}),
+            CHUNK.model_copy(update={"file": "..\\seeded\\chunks.py", "claim": "other"}),
+            CHUNK.model_copy(update={"file": "C:\\seeded\\chunks.py", "claim": "third"}),
+        ],
+        local_map(),
+        8,
+    )
+
+    assert [record.hypothesis.file for record in records] == ["seeded/chunks.py"]
+    assert records[0].fingerprint == prepare_hypotheses([CHUNK], local_map(), 8)[0][0].fingerprint
+    assert dropped == 3
 
 
 def test_a_file_that_does_not_parse_only_has_comment_lines(tmp_path: Path) -> None:

@@ -24,7 +24,7 @@ from app.llm.model import LLMRuntime
 from app.repomap.controller import build_repo_map
 from app.repomap.model import RepoMap, Symbol, SymbolKind
 from app.report.controller import code_span, md_text
-from app.repos.controller import remove_workspace
+from app.repos.controller import normalize_repo_path, remove_workspace
 from app.runs.model import FindingStatus, RunRecord, RunStatus
 from app.runs.repository import get_run, insert_run, transition_status
 from app.sandbox.controller import run_baseline
@@ -107,15 +107,15 @@ def content_sha(repo_dir: Path) -> str:
 
 
 def normal_path(path: str) -> str:
-    """Normalize a repository path from the model (backslashes, ``./``).
+    """Normalize a repository path from the model with the agent's shared rule.
 
     Args:
         path: Path.
 
     Returns:
-        POSIX path.
+        The normalized POSIX path, or the text unchanged when the rule refuses it (it then matches nothing).
     """
-    return PurePosixPath(path.replace("\\", "/")).as_posix()
+    return normalize_repo_path(path) or path
 
 
 def symbol_at(symbols: list[Symbol], line: int, prefix: str = "") -> str | None:

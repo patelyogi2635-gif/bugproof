@@ -105,7 +105,7 @@ from app.llm.controller import (
 from app.llm.model import ChatMessage, LLMRequest, ModelTier, Role, ToolCall, ToolMode
 from app.repomap.controller import build_module_index, render_repo_map
 from app.repomap.model import FileOutline, RepoMap, Symbol
-from app.repos.controller import is_test_path
+from app.repos.controller import is_test_path, normalize_repo_path
 from app.runs.model import EventType, FindingStatus
 from app.sandbox.model import ReportState, SessionExec, TestOutcome
 from app.scanners.model import Severity
@@ -294,7 +294,11 @@ def prepare_hypotheses(
     """
     kept: list[HypothesisRecord] = []
     seen: set[str] = set()
-    for hypothesis in hypotheses:
+    for raw in hypotheses:
+        path = normalize_repo_path(raw.file)
+        if path is None:
+            continue
+        hypothesis = raw.model_copy(update={"file": path})
         fingerprint = hypothesis_fingerprint(hypothesis)
         if fingerprint in seen or not points_into_code(hypothesis, repo_map) or len(kept) >= limit:
             continue
@@ -473,19 +477,6 @@ def evidence_line_problem(kind: EvidenceKind, line: int, kinds: PythonLines | No
     return None if line in allowed else f"line is code, not a {kind.value}"
 
 
-def same_path(left: str, right: str) -> bool:
-    """Compare two repository paths given by the model, ignoring ``./`` and backslashes.
-
-    Args:
-        left: A path.
-        right: Another path.
-
-    Returns:
-        Whether they name the same file.
-    """
-    return PurePosixPath(left.replace("\\", "/")).as_posix() == PurePosixPath(right.replace("\\", "/")).as_posix()
-
-
 def check_evidence(ctx: AgentContext, hypothesis: BugHypothesis) -> EvidenceCheck | None:
     """Check the hypothesis's citations and keep the repository's own text for those that are real documentation
     (blocking).
@@ -508,17 +499,17 @@ def check_evidence(ctx: AgentContext, hypothesis: BugHypothesis) -> EvidenceChec
         if item.kind == EvidenceKind.LANGUAGE_RULE:
             check.kept.append(CitedEvidence(**item.model_dump()))
             continue
-        if item.file is None or item.line is None:
+        path = normalize_repo_path(item.file) if item.file is not None else None
+        if path is None or item.line is None:
             return None
-        lines = read_repo_text(ctx.repo_dir, item.file, ctx.settings)
+        lines = read_repo_text(ctx.repo_dir, path, ctx.settings)
         if isinstance(lines, str) or item.line > len(lines) or not lines[item.line - 1].strip():
             return None
-        path = PurePosixPath(item.file.replace("\\", "/")).as_posix()
         if path not in parsed:
             is_python = PurePosixPath(path).suffix.lower() in PYTHON_SUFFIXES
             parsed[path] = python_lines(lines) if is_python else None
         is_test = path in tests or is_test_path(PurePosixPath(path))
-        suspected = same_path(path, hypothesis.file) and item.line == hypothesis.line
+        suspected = path == normalize_repo_path(hypothesis.file) and item.line == hypothesis.line
         if suspected or evidence_line_problem(item.kind, item.line, parsed[path], is_test) is not None:
             check.dropped += 1
             continue
@@ -2078,7 +2069,7 @@ async def fix_record(
             update={
                 "status": FixStatus.FIXED,
                 "reason": None,
-                "edits": patch.edits,
+                "edits": prepared.edits,
                 "diff": prepared.diff,
                 "suite": suite,
                 "warnings": prepared.warnings,

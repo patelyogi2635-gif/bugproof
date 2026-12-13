@@ -62,6 +62,7 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
   - Tests: `tests/evals/test_metrics.py` (pure), `test_benchmark_docker.py` (benchmark self-check in the sandbox), `test_harness.py` (fake-LLM harness with db + docker; timeout and interrupt paths); evidence tests in `tests/agent/test_checks.py` and `test_agent_flow.py`; fix-line tests in `tests/report/test_report.py`.
   - Local gate: see the Phase 9 report.
   - Next: the user runs `uv lock`, the real eval (`uv run python -m evals.run --repeat 3`), pastes the headline into the README, labels unmatched findings if any, and pushes; CI green; merge; tag v0.10.0.
+- Phase 9 CI fix on 2026-12-13 (decision 170): the Linux job failed `test_each_kind_must_match_its_line[evidence9-False]` because a backslash evidence path meant different files per OS. All LLM-given paths now go through `normalize_repo_path` (evidence, read_file, hypothesis file, fix edits, eval matching), with cross-OS tests in `tests/repos/test_repo_paths.py`, `tests/agent/test_checks.py`, `test_tools.py` and `test_fixes.py`. Checked on Linux in a throwaway `python:3.13-slim` container.
 - Known gaps after Phase 9:
   - The benchmark is tiny (8 bugs) and uses one model family, so the numbers show that the verifier works, not real-world recall.
   - Only documented bugs can be confirmed (evidence rule).

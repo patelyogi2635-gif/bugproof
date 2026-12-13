@@ -805,6 +805,27 @@ def is_git_dir_name(part: str) -> bool:
     return name == ".git" or GIT_SHORT_NAME_PATTERN.fullmatch(name) is not None
 
 
+def normalize_repo_path(path: str) -> str | None:
+    """Turn a repository path written by the LLM into one POSIX relative path, the same on every OS.
+
+    Backslashes become ``/`` and ``.`` segments are dropped. Absolute paths, drive letters and other colons, NUL
+    bytes, and empty or ``..`` segments are refused. ``resolve_inside_repo`` stays the final guard on the file system.
+
+    Args:
+        path: Path as the model wrote it.
+
+    Returns:
+        The normalized path (``pkg/mod.py``), or None when it is not a plain path inside the repository.
+    """
+    text = path.replace("\\", "/")
+    if not text.strip() or "\x00" in text or ":" in text or text.startswith("/"):
+        return None
+    parts = [part for part in text.split("/") if part != "."]
+    if not parts or any(not part or part == ".." for part in parts):
+        return None
+    return "/".join(parts)
+
+
 def resolve_inside_repo(repo_root: Path, relative_path: str) -> Path:
     """Resolve a path the agent asks for and refuse anything outside the repository or inside .git.
 

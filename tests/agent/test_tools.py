@@ -30,11 +30,21 @@ def test_read_file_numbers_lines_and_caps_the_range() -> None:
     assert "   23|" not in text
 
 
+@pytest.mark.parametrize("path", ["seeded\\chunks.py", "./seeded/chunks.py", ".\\seeded\\chunks.py"])
+def test_read_file_normalizes_the_path_the_same_on_every_os(path: str) -> None:
+    assert read_file(SEEDED, path, 13, 15, local_settings()) == read_file(
+        SEEDED, "seeded/chunks.py", 13, 15, local_settings()
+    ).replace("seeded/chunks.py", path, 1)
+
+
 @pytest.mark.parametrize(
     ("path", "error"),
     [
         ("../fakes.py", "path not allowed"),
+        ("..\\fakes.py", "path not allowed"),
         ("/etc/passwd", "path not allowed"),
+        ("C:\\x", "path not allowed"),
+        ("seeded//chunks.py", "path not allowed"),
         (".git/config", "path not allowed"),
         ("seeded/missing.py", "file not found"),
         ("seeded/__pycache__", "only source and text files can be read"),

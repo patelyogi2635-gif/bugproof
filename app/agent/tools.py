@@ -6,7 +6,7 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.repomap.controller import render_repo_map
 from app.repomap.model import RepoMap
-from app.repos.controller import resolve_inside_repo
+from app.repos.controller import normalize_repo_path, resolve_inside_repo
 from app.sandbox.model import SandboxReport, TestOutcome
 from app.scanners.model import ScanFinding
 
@@ -67,11 +67,14 @@ def read_repo_text(repo_dir: Path, path: str, settings: Settings) -> list[str] |
     Returns:
         The file's lines, or an error text.
     """
+    normalized = normalize_repo_path(path)
+    if normalized is None:
+        return tool_error("path not allowed")
     try:
-        target = resolve_inside_repo(repo_dir, path)
+        target = resolve_inside_repo(repo_dir, normalized)
     except AppError:
         return tool_error("path not allowed")
-    if PurePosixPath(path).suffix.lower() not in READABLE_SUFFIXES:
+    if PurePosixPath(normalized).suffix.lower() not in READABLE_SUFFIXES:
         return tool_error("only source and text files can be read")
     try:
         info = target.lstat()

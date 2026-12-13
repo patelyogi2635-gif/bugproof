@@ -333,6 +333,7 @@ class PreparedPatch(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     files: dict[str, str] = Field(default_factory=dict, description="Changed files, full new text.")
+    edits: list[CodeEdit] = Field(default_factory=list, description="The patch's edits with normalized paths.")
     diff: str = ""
     changed_lines: int = Field(default=0, ge=0)
     warnings: list[str] = Field(default_factory=list)

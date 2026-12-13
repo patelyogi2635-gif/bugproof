@@ -204,3 +204,13 @@ Newest at the bottom. Each entry: decision, why, alternatives considered.
     - The hypothesis's own `file:line` never counts, whatever its kind.
     A citation of a missing, out-of-range or blank line still rejects the hypothesis (the model invented it). A real line of the wrong kind is dropped, with an `agent_evidence_dropped` log (seq and counts only). When nothing is left, the hypothesis is rejected with `evidence_invalid` before any LLM call. The hunter prompt says so. The fix line in the report now ends the rationale with exactly one period (`sentence()`), so it no longer reads `dropped.. Full suite`.
 169. Version 0.10.0 after Phase 9 (2026-12-13), per decision 18.
+170. One path rule for every path the LLM gives (2026-12-13, found by the Linux CI job). `pkg\\area.py` was a separator on Windows and a literal file name on Linux, so the same model output dropped one evidence line on Windows and rejected the whole hypothesis on Linux. `normalize_repo_path` (app/repos/controller.py) is pure string work, so it gives the same result on every OS:
+    - Backslashes become `/` and `.` segments are dropped.
+    - Empty text, NUL bytes, any colon (drive letters, NTFS streams), a leading `/` (absolute, UNC after the backslash swap), and empty or `..` segments are refused.
+    It runs at every entry point:
+    - `read_repo_text` (the `read_file` tool, evidence, code excerpts, hunter source): a refused path gives `path not allowed`.
+    - `check_evidence`: a refused path rejects the hypothesis, like a missing line; the suspected-line comparison uses normalized paths on both sides.
+    - `prepare_hypotheses`: the hypothesis file is rewritten to its normal form before the fingerprint, so `a\\b.py` and `./a/b.py` are duplicates; a refused path is dropped.
+    - `prepare_patch`: every edit's file is normalized and a refused one is a patch problem. The accepted edits are stored normalized (`PreparedPatch.edits`), so publishing and resume replay POSIX paths.
+    - The eval matcher uses the same rule.
+    `resolve_inside_repo` stays the final guard (symlinks, `.git`, escapes). A fixer edit on `seeded\\chunks.py` is now accepted as `seeded/chunks.py` instead of refused.

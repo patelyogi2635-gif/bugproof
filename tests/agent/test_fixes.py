@@ -139,7 +139,6 @@ def test_a_patch_that_detects_the_test_run_is_refused(extra: str) -> None:
         ("seeded/../seeded/chunks.py", "not an allowed source path"),
         ("/etc/passwd.py", "not an allowed source path"),
         (".hidden/x.py", "not an allowed source path"),
-        ("seeded\\chunks.py", "not an allowed source path"),
         ("README.md", "not an allowed source path"),
         ("seeded/missing.py", "not a source file of the repository map"),
     ],
@@ -147,6 +146,22 @@ def test_a_patch_that_detects_the_test_run_is_refused(extra: str) -> None:
 def test_forbidden_paths_are_refused(path: str, expected: str) -> None:
     assert expected in (patch_path_problem(path, local_map()) or "")
     assert any(expected in problem for problem in prepare((path, "x", "y")).problems)
+
+
+def test_a_backslash_edit_path_is_normalized_and_stored_normalized() -> None:
+    prepared = prepare(("seeded\\chunks.py", BUGGY_RANGE, FIXED_RANGE))
+
+    assert prepared.problems == []
+    assert list(prepared.files) == [CHUNKS]
+    assert [edit.file for edit in prepared.edits] == [CHUNKS]
+
+
+@pytest.mark.parametrize("path", ["C:\\seeded\\chunks.py", "..\\seeded\\chunks.py", "/seeded/chunks.py"])
+def test_unsafe_edit_paths_are_refused_on_every_os(path: str) -> None:
+    prepared = prepare((path, BUGGY_RANGE, FIXED_RANGE))
+
+    assert prepared.files == {}
+    assert any("not an allowed source path" in problem for problem in prepared.problems)
 
 
 def test_source_files_of_the_map_may_change() -> None:
