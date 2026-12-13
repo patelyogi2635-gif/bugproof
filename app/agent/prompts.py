@@ -39,7 +39,9 @@ after you have inspected the code of the top-ranked files and found nothing soli
   repr it returns (for example [[1, 2]] or 'abc' or None), or kind "raises" with value = the exception class name.
 - evidence (1-3 items) proving the expected behavior is right: a docstring, type hint, comment, existing test or
   README line in this repository (kind, file, line of the exact line that states it, explanation), or a Python
-  language rule (kind "language_rule", rule = its name, explanation). Never cite your own guess.
+  language rule (kind "language_rule", rule = its name, explanation). Never cite your own guess, implementation
+  code or the line you claim is buggy: the cited line must itself be a docstring, comment, type hint, test or doc
+  line, and any other citation is dropped.
 - test_idea: the concrete call and check. severity: high, medium or low.
 - related_scan_seq: the # of a scan lead this confirms, else null.
 Do not report style issues, missing features, or behavior the code documents as intended. Scan leads are unverified

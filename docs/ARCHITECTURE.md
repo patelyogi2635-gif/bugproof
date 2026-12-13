@@ -43,7 +43,8 @@ flowchart LR
 - Publish (`app/publish`): approve/reject endpoints, the `publications` queue, and the publish job. It only uses its own httpx client with the publish token, created in the worker. No git binary, clone or subprocess is involved, and the token never leaves the `Authorization` header (decisions 141-152).
 - Static scan (`app/scanners`): ruff + bandit in a second hardened container per attempt with no network and only the repo's `.py` files; their JSON is treated as hostile input (decisions 93-100).
 - Storage: Postgres (runs, which are also the job queue; `publications`, the publish job queue; findings with their `finding_evidence` and `finding_fixes`; events; repo map cache; test baselines; `llm_calls`; the agent summary on the run).
-- Observability: structured logs with run_id; Langfuse for LLM traces and cost.
+- Observability: structured logs with run_id; `llm_calls` (one row per LLM call: step, model, status, tokens, latency, never prompt text) is the cost and trace record. Langfuse is not used (decision 164).
+- Evals (`evals/`): a seeded-bug benchmark (`evals/repos/<name>/repo`, `truth.json`, hidden `holdout/` tests) and `python -m evals.run`. It starts a worker with a local copy step instead of the clone, runs each repo through the real pipeline one at a time, scores the stored findings against the truth, replays accepted fixes against the holdout tests in a fresh sandbox, and writes `evals/results/` (decisions 159-167).
 
 ## Security design
 - Repo content is data, never instructions. Prompts wrap file contents clearly as untrusted input.
@@ -65,8 +66,8 @@ flowchart LR
 | Sandbox | Docker CLI via subprocess (decision 65), own image with baked Pythons, squid egress proxy | Docker SDK for Python, gVisor (runsc), Firecracker, self-hosted E2B |
 | Code understanding | tree-sitter + ripgrep | Qdrant embeddings later |
 | Static analysis | ruff, bandit (Phase 5, decision 93) | mypy, Semgrep CE, pip-audit, gitleaks, pyright, osv-scanner |
-| Testing | pytest, pytest-asyncio, pytest-timeout, coverage.py, Hypothesis, mutmut (evals) | — |
+| Testing | pytest, pytest-asyncio, pytest-timeout, coverage.py; evals with a seeded benchmark and hand-applied mutations (decision 160) | mutmut, Hypothesis |
 | GitHub | httpx for the REST API now; githubkit or PyGithub for publishing | — |
-| Observability | Langfuse (self-hosted) | Arize Phoenix |
+| Observability | Structured logs + `llm_calls` table (decision 164) | Langfuse (self-hosted), Arize Phoenix |
 | UI | React + Vite on Netlify | Streamlit |
 | Deploy | docker compose; API on a PaaS; worker on a free VM with Docker | Local run + recorded demo |

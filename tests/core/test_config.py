@@ -142,7 +142,7 @@ def test_default_fix_limits() -> None:
     assert (settings.agent_fix_timeout_s, settings.agent_fix_max_diff_lines, settings.app_version) == (
         600.0,
         80,
-        "0.9.0",
+        "0.10.0",
     )
 
 

@@ -99,11 +99,20 @@ def context():
     return ctx
 
 
-def test_evidence_keeps_the_repositorys_own_text() -> None:
-    cited = check_evidence(context(), CHUNK.evidence)
+def with_evidence(*items: dict, hypothesis: BugHypothesis = CHUNK) -> BugHypothesis:
+    return hypothesis.model_copy(update={"evidence": [Evidence.model_validate(item) for item in items]})
 
-    assert cited is not None and cited[0].cited_text is not None
-    assert cited[0].cited_text.startswith("The last list holds the remaining items")
+
+def cite(kind: str, line: int, file: str = "seeded/chunks.py") -> dict:
+    return {"kind": kind, "file": file, "line": line, "explanation": "x"}
+
+
+def test_evidence_keeps_the_repositorys_own_text() -> None:
+    check = check_evidence(context(), CHUNK)
+
+    assert check is not None and check.dropped == 0
+    assert check.kept[0].cited_text is not None
+    assert check.kept[0].cited_text.startswith("The last list holds the remaining items")
 
 
 @pytest.mark.parametrize(
@@ -117,22 +126,111 @@ def test_evidence_keeps_the_repositorys_own_text() -> None:
     ],
 )
 def test_bad_citations_reject_the_evidence(evidence: dict) -> None:
-    assert check_evidence(context(), [Evidence.model_validate(evidence)]) is None
+    assert check_evidence(context(), with_evidence(evidence)) is None
 
 
-def test_one_bad_citation_rejects_all_evidence() -> None:
-    good = CHUNK.evidence[0]
-    bad = Evidence(kind="docstring", file="seeded/chunks.py", line=3, explanation="blank")
-
-    assert check_evidence(context(), [good, bad]) is None
+def test_one_missing_citation_rejects_all_evidence() -> None:
+    assert check_evidence(context(), with_evidence(cite("docstring", 4), cite("docstring", 3))) is None
 
 
 def test_language_rule_needs_no_file() -> None:
-    rule = Evidence(kind="language_rule", rule="range end is exclusive", explanation="range(0, n) stops at n - 1")
+    rule = {"kind": "language_rule", "rule": "range end is exclusive", "explanation": "range(0, n) stops at n - 1"}
 
-    cited = check_evidence(context(), [rule])
+    check = check_evidence(context(), with_evidence(rule))
 
-    assert cited is not None and cited[0].cited_text is None
+    assert check is not None and check.kept[0].cited_text is None
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        cite("docstring", 15),
+        cite("comment", 15),
+        cite("type_hint", 15),
+        cite("readme", 15),
+        cite("docstring", 13),
+        cite("comment", 14),
+        cite("test", 13),
+        cite("docstring", 1),
+    ],
+)
+def test_implementation_code_is_never_evidence(evidence: dict) -> None:
+    check = check_evidence(context(), with_evidence(evidence))
+
+    assert check is not None and (check.kept, check.dropped) == ([], 1)
+
+
+def test_the_suspected_line_is_dropped_even_when_it_is_documentation() -> None:
+    hypothesis = CHUNK.model_copy(update={"line": 4})
+
+    check = check_evidence(context(), with_evidence(cite("docstring", 4), hypothesis=hypothesis))
+
+    assert check is not None and (check.kept, check.dropped) == ([], 1)
+
+
+def test_good_evidence_is_kept_and_code_evidence_dropped() -> None:
+    check = check_evidence(context(), with_evidence(cite("docstring", 4), cite("docstring", 15)))
+
+    assert check is not None and check.dropped == 1
+    assert [(item.kind, item.line) for item in check.kept] == [("docstring", 4)]
+
+
+def test_existing_tests_are_evidence() -> None:
+    check = check_evidence(context(), with_evidence(cite("test", 5, "tests/test_chunks.py")))
+
+    assert check is not None and check.dropped == 0 and check.kept[0].line == 5
+
+
+AREA = """def area(width: float, height: float) -> float:  # never negative
+    \"\"\"Return the area of a rectangle.\"\"\"
+    # the area is width times height
+    label = "# not a comment"
+    return width + height
+"""
+
+
+def area_context(tmp_path: Path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "area.py").write_text(AREA, encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Area\n\nArea is width times height.\n", encoding="utf-8")
+    return context().model_copy(update={"repo_dir": tmp_path})
+
+
+AREA_BUG = CHUNK.model_copy(update={"file": "pkg/area.py", "line": 5, "function": "area"})
+
+
+@pytest.mark.parametrize(
+    ("evidence", "kept"),
+    [
+        (cite("type_hint", 1, "pkg/area.py"), True),
+        (cite("comment", 1, "pkg/area.py"), True),
+        (cite("docstring", 2, "pkg/area.py"), True),
+        (cite("comment", 3, "pkg/area.py"), True),
+        (cite("readme", 3, "./pkg/area.py"), True),
+        (cite("readme", 3, "README.md"), True),
+        (cite("comment", 4, "pkg/area.py"), False),
+        (cite("type_hint", 4, "pkg/area.py"), False),
+        (cite("docstring", 5, "pkg/area.py"), False),
+        (cite("comment", 5, "pkg\\area.py"), False),
+    ],
+)
+def test_each_kind_must_match_its_line(tmp_path: Path, evidence: dict, kept: bool) -> None:
+    check = check_evidence(area_context(tmp_path), with_evidence(evidence, hypothesis=AREA_BUG))
+
+    assert check is not None and (len(check.kept), check.dropped) == ((1, 0) if kept else (0, 1))
+
+
+def test_a_file_that_does_not_parse_only_has_comment_lines(tmp_path: Path) -> None:
+    (tmp_path / "broken.py").write_text('# the result is never None\ndef f(:\n    """Docs."""\n', encoding="utf-8")
+    ctx = context().model_copy(update={"repo_dir": tmp_path})
+    hypothesis = CHUNK.model_copy(update={"file": "broken.py", "line": 2})
+
+    check = check_evidence(
+        ctx, with_evidence(cite("comment", 1, "broken.py"), cite("docstring", 3, "broken.py"), hypothesis=hypothesis)
+    )
+
+    assert check is not None and check.dropped == 1
+    assert [item.line for item in check.kept] == [1]
 
 
 @pytest.mark.parametrize(
@@ -154,4 +252,4 @@ def test_symlinked_evidence_outside_the_repo_is_refused(tmp_path: Path) -> None:
     (repo / "link.md").symlink_to(SEEDED.parent.parent / "test_checks.py")
     ctx = context().model_copy(update={"repo_dir": repo})
 
-    assert check_evidence(ctx, [Evidence(kind="readme", file="link.md", line=1, explanation="x")]) is None
+    assert check_evidence(ctx, with_evidence(cite("readme", 1, "link.md"))) is None
