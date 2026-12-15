@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.auth.repository import upsert_user
 from app.core.config import Settings
 from app.core.db import transaction
 from app.core.errors import AppError, ErrorCode
@@ -34,9 +35,15 @@ def make_sha(number: int) -> str:
     return f"{number:040x}"
 
 
-async def create(engine: AsyncEngine, settings: Settings, sha: str = make_sha(1), repo: str = REPO) -> RunRecord:
+async def owner(engine: AsyncEngine, settings: Settings, github_id: int = 1) -> UUID:
     async with transaction(engine, settings) as conn:
-        return await insert_run(conn, uuid4(), repo, URL, "main", sha)
+        return (await upsert_user(conn, github_id, f"user{github_id}")).id
+
+
+async def create(engine: AsyncEngine, settings: Settings, sha: str = make_sha(1), repo: str = REPO) -> RunRecord:
+    owner_id = await owner(engine, settings)
+    async with transaction(engine, settings) as conn:
+        return await insert_run(conn, uuid4(), repo, URL, "main", sha, owner_id)
 
 
 async def move(
@@ -46,13 +53,13 @@ async def move(
         return await transition_status(conn, run_id, to, frozenset(froms))
 
 
-async def create_or_reuse(engine: AsyncEngine, settings: Settings, sha: str) -> tuple[RunRecord, bool]:
+async def create_or_reuse(engine: AsyncEngine, settings: Settings, sha: str, owner_id: UUID) -> tuple[RunRecord, bool]:
     async with transaction(engine, settings) as conn:
-        await lock_run_key(conn, run_lock_key(REPO, sha))
-        existing = await find_reusable_run(conn, REPO, sha, WINDOW_S)
+        await lock_run_key(conn, run_lock_key(owner_id))
+        existing = await find_reusable_run(conn, owner_id, REPO, sha, WINDOW_S)
         if existing is not None:
             return existing, False
-        return await insert_run(conn, uuid4(), REPO, URL, "main", sha), True
+        return await insert_run(conn, uuid4(), REPO, URL, "main", sha, owner_id), True
 
 
 async def count_runs(engine: AsyncEngine) -> int:
@@ -60,9 +67,11 @@ async def count_runs(engine: AsyncEngine) -> int:
         return (await conn.execute(select(func.count()).select_from(runs))).scalar_one()
 
 
-def test_run_lock_key_ignores_case() -> None:
-    assert run_lock_key("Pallets/ItsDangerous", "ABC") == run_lock_key("pallets/itsdangerous", "abc")
-    assert run_lock_key("a/b", "1") != run_lock_key("a/b", "2")
+def test_run_lock_key_is_per_user() -> None:
+    first, second = uuid4(), uuid4()
+
+    assert run_lock_key(first) == run_lock_key(first)
+    assert run_lock_key(first) != run_lock_key(second)
 
 
 async def test_insert_and_get_run(db_engine: AsyncEngine, settings: Settings) -> None:
@@ -197,35 +206,41 @@ async def test_deleting_a_run_deletes_its_events(db_engine: AsyncEngine, setting
 
 async def test_reusable_run_found_within_window(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
+    run_owner = run.owner_id
+    stranger = await owner(db_engine, settings, github_id=2)
     async with transaction(db_engine, settings) as conn:
-        assert await find_reusable_run(conn, REPO, run.commit_sha, WINDOW_S) == run
-        assert await find_reusable_run(conn, REPO, make_sha(2), WINDOW_S) is None
-        assert await find_reusable_run(conn, "other/repo", run.commit_sha, WINDOW_S) is None
-        assert await find_reusable_run(conn, REPO, run.commit_sha, 0) is None
+        assert await find_reusable_run(conn, run_owner, REPO, run.commit_sha, WINDOW_S) == run
+        assert await find_reusable_run(conn, run_owner, REPO, make_sha(2), WINDOW_S) is None
+        assert await find_reusable_run(conn, run_owner, "other/repo", run.commit_sha, WINDOW_S) is None
+        assert await find_reusable_run(conn, run_owner, REPO, run.commit_sha, 0) is None
+        assert await find_reusable_run(conn, stranger, REPO, run.commit_sha, WINDOW_S) is None
 
 
 async def test_done_run_is_reused_but_failed_run_is_not(db_engine: AsyncEngine, settings: Settings) -> None:
     done = await create(db_engine, settings, make_sha(1))
+    run_owner = done.owner_id
     await claim(db_engine, settings)
     await move(db_engine, settings, done.id, RunStatus.DONE, RunStatus.RUNNING)
     failed = await create(db_engine, settings, make_sha(2))
     await move(db_engine, settings, failed.id, RunStatus.FAILED, RunStatus.QUEUED)
     async with transaction(db_engine, settings) as conn:
-        assert (await find_reusable_run(conn, REPO, make_sha(1), WINDOW_S)).id == done.id
-        assert await find_reusable_run(conn, REPO, make_sha(2), WINDOW_S) is None
+        assert (await find_reusable_run(conn, run_owner, REPO, make_sha(1), WINDOW_S)).id == done.id
+        assert await find_reusable_run(conn, run_owner, REPO, make_sha(2), WINDOW_S) is None
 
 
 async def test_run_outside_window_is_not_reused(db_engine: AsyncEngine, settings: Settings) -> None:
     run = await create(db_engine, settings)
+    run_owner = run.owner_id
     async with transaction(db_engine, settings) as conn:
         await conn.execute(
             runs.update().where(runs.c.id == run.id).values(created_at=func.now() - func.make_interval(0, 0, 0, 0, 1))
         )
-        assert await find_reusable_run(conn, REPO, run.commit_sha, WINDOW_S) is None
+        assert await find_reusable_run(conn, run_owner, REPO, run.commit_sha, WINDOW_S) is None
 
 
 async def test_concurrent_creates_for_same_commit_make_one_run(db_engine: AsyncEngine, settings: Settings) -> None:
-    results = await asyncio.gather(*(create_or_reuse(db_engine, settings, make_sha(7)) for _ in range(10)))
+    user_id = await owner(db_engine, settings)
+    results = await asyncio.gather(*(create_or_reuse(db_engine, settings, make_sha(7), user_id) for _ in range(10)))
     assert sum(created for _, created in results) == 1
     assert len({run.id for run, _ in results}) == 1
     assert await count_runs(db_engine) == 1
@@ -234,7 +249,8 @@ async def test_concurrent_creates_for_same_commit_make_one_run(db_engine: AsyncE
 async def test_concurrent_creates_for_different_commits_do_not_block(
     db_engine: AsyncEngine, settings: Settings
 ) -> None:
-    results = await asyncio.gather(*(create_or_reuse(db_engine, settings, make_sha(n)) for n in range(10)))
+    user_id = await owner(db_engine, settings)
+    results = await asyncio.gather(*(create_or_reuse(db_engine, settings, make_sha(n), user_id) for n in range(10)))
     assert all(created for _, created in results)
     assert await count_runs(db_engine) == 10
 

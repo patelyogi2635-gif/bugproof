@@ -100,3 +100,63 @@ def request_context_middleware(app: ASGIApp, max_request_id_length: int) -> ASGI
             request_id_var.reset(token)
 
     return middleware
+
+
+API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+NO_STORE_PREFIXES = ("/auth/",)
+
+
+def security_headers(path: str, docs_paths: frozenset[str]) -> dict[str, str]:
+    """Choose the security headers for one response.
+
+    The API only returns JSON, SSE and Markdown text, so its CSP allows nothing. The interactive docs pages load
+    scripts and styles from a CDN, so they keep the browser default. Auth answers (the CSRF token) are never cached.
+
+    Args:
+        path: Request path.
+        docs_paths: Paths of the docs pages.
+
+    Returns:
+        Header names and values.
+    """
+    headers = dict(SECURITY_HEADERS)
+    if path not in docs_paths:
+        headers["Content-Security-Policy"] = API_CSP
+    if path.startswith(NO_STORE_PREFIXES):
+        headers["Cache-Control"] = "no-store"
+    return headers
+
+
+def security_headers_middleware(app: ASGIApp, docs_paths: frozenset[str]) -> ASGIApp:
+    """Add security headers to every HTTP response without buffering it (SSE keeps streaming).
+
+    Args:
+        app: Next ASGI application.
+        docs_paths: Paths of the docs pages, which keep the default CSP.
+
+    Returns:
+        ASGI application.
+    """
+
+    async def middleware(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        extra = security_headers(scope["path"], docs_paths)
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in extra.items():
+                    headers[name] = value
+            await send(message)
+
+        await app(scope, receive, send_with_headers)
+
+    return middleware

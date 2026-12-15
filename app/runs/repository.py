@@ -29,6 +29,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.auth.repository import users
 from app.core.db import metadata
 from app.core.errors import AppError, ErrorCode
 from app.runs.model import (
@@ -44,7 +45,8 @@ from app.runs.model import (
 )
 from app.scanners.model import ScanReport, ScanTool, Severity
 
-RUN_LOCK_PREFIX = "run:"
+RUN_LOCK_PREFIX = "run-create:user:"
+GLOBAL_RUN_LOCK_KEY = "run-create:global"
 CLEARED_LEASE: dict[str, None] = {"lease_token": None, "lease_owner": None, "lease_expires_at": None}
 LEASE_INVARIANT_SQL = (
     "(status = 'running') = (lease_token IS NOT NULL AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)"
@@ -88,6 +90,7 @@ runs = Table(
     Column("map_config_hash", Text),
     Column("scan_summary", JSONB),
     Column("agent_summary", JSONB),
+    Column("owner_id", Uuid, ForeignKey(users.c.id, ondelete="SET NULL")),
     CheckConstraint(f"status IN ({sql_in_list([s.value for s in RunStatus])})", name="status_valid"),
     CheckConstraint("commit_sha ~ '^[0-9a-f]{40}$'", name="commit_sha_hex"),
     CheckConstraint("event_seq >= 0", name="event_seq_non_negative"),
@@ -98,6 +101,7 @@ runs = Table(
     Index("ix_runs_active_status", "status", postgresql_where=text("status IN ('queued', 'running')")),
     Index("ix_runs_claimable", "next_attempt_at", "created_at", postgresql_where=text("status = 'queued'")),
     Index("ix_runs_lease_expiry", "lease_expires_at", postgresql_where=text("status = 'running'")),
+    Index("ix_runs_owner_created_at", "owner_id", "created_at"),
 )
 
 findings = Table(
@@ -139,17 +143,18 @@ events = Table(
 )
 
 
-def run_lock_key(repo_full_name: str, commit_sha: str) -> str:
-    """Build the advisory-lock key that serializes run creation for one repository commit.
+def run_lock_key(owner_id: UUID) -> str:
+    """Build the advisory-lock key that serializes run creation for one user.
+
+    Reuse and the daily quota are both per user, so one lock per user makes both checks race-free.
 
     Args:
-        repo_full_name: ``owner/name``.
-        commit_sha: Pinned commit SHA.
+        owner_id: User who starts the run.
 
     Returns:
-        Case-insensitive key such as ``run:pallets/itsdangerous@672971d...``.
+        Key such as ``run-create:user:<uuid>``.
     """
-    return f"{RUN_LOCK_PREFIX}{repo_full_name.lower()}@{commit_sha.lower()}"
+    return f"{RUN_LOCK_PREFIX}{owner_id}"
 
 
 async def lock_run_key(conn: AsyncConnection, key: str) -> None:
@@ -165,14 +170,16 @@ async def lock_run_key(conn: AsyncConnection, key: str) -> None:
 
 
 async def find_reusable_run(
-    conn: AsyncConnection, repo_full_name: str, commit_sha: str, window_s: int
+    conn: AsyncConnection, owner_id: UUID, repo_full_name: str, commit_sha: str, window_s: int
 ) -> RunRecord | None:
-    """Find the newest run of the same commit that a new request may reuse instead of starting another.
+    """Find the user's newest run of the same commit that a new request may reuse instead of starting another.
 
-    Failed runs never count, so retrying after a failure starts a fresh run.
+    Failed runs never count, so retrying after a failure starts a fresh run. Runs of other users never count,
+    because a user may only see their own runs.
 
     Args:
-        conn: Connection inside an open transaction, holding the advisory lock for this key.
+        conn: Connection inside an open transaction, holding the user's advisory lock.
+        owner_id: User who asks for the run.
         repo_full_name: ``owner/name`` as returned by GitHub.
         commit_sha: Pinned commit SHA.
         window_s: Only runs created within this many seconds count; 0 disables reuse.
@@ -185,6 +192,7 @@ async def find_reusable_run(
     query = (
         select(runs)
         .where(
+            runs.c.owner_id == owner_id,
             runs.c.repo_full_name == repo_full_name,
             runs.c.commit_sha == commit_sha,
             runs.c.status.in_([status.value for status in REUSABLE_STATUSES]),
@@ -198,7 +206,13 @@ async def find_reusable_run(
 
 
 async def insert_run(
-    conn: AsyncConnection, run_id: UUID, repo_full_name: str, repo_url: str, ref: str, commit_sha: str
+    conn: AsyncConnection,
+    run_id: UUID,
+    repo_full_name: str,
+    repo_url: str,
+    ref: str,
+    commit_sha: str,
+    owner_id: UUID | None = None,
 ) -> RunRecord:
     """Insert a new run in the ``queued`` state.
 
@@ -209,13 +223,21 @@ async def insert_run(
         repo_url: Canonical repository URL.
         ref: Ref the user asked for (branch, tag or SHA), after resolution.
         commit_sha: Pinned commit SHA (40 lowercase hex characters).
+        owner_id: User who started the run; None for runs without an owner (evals), which only admins see.
 
     Returns:
         The stored run.
     """
     statement = (
         insert(runs)
-        .values(id=run_id, repo_full_name=repo_full_name, repo_url=repo_url, ref=ref, commit_sha=commit_sha)
+        .values(
+            id=run_id,
+            repo_full_name=repo_full_name,
+            repo_url=repo_url,
+            ref=ref,
+            commit_sha=commit_sha,
+            owner_id=owner_id,
+        )
         .returning(runs)
     )
     row = (await conn.execute(statement)).mappings().one()
@@ -241,6 +263,7 @@ async def list_runs_page(
     limit: int,
     after: tuple[datetime, UUID] | None = None,
     status: RunStatus | None = None,
+    owner_id: UUID | None = None,
 ) -> list[RunRecord]:
     """List runs newest first with keyset pagination.
 
@@ -249,6 +272,7 @@ async def list_runs_page(
         limit: Maximum rows to return. Pass ``page_size + 1`` to learn whether another page exists.
         after: ``(created_at, id)`` of the last row of the previous page, or None for the first page.
         status: Only runs in this state, when given.
+        owner_id: Only this user's runs, when given (every run otherwise, for admins).
 
     Returns:
         Runs ordered by ``created_at`` then ``id``, both descending.
@@ -258,6 +282,8 @@ async def list_runs_page(
         query = query.where(tuple_(runs.c.created_at, runs.c.id) < tuple_(*after))
     if status is not None:
         query = query.where(runs.c.status == status.value)
+    if owner_id is not None:
+        query = query.where(runs.c.owner_id == owner_id)
     rows = (await conn.execute(query)).mappings().all()
     return [RunRecord.model_validate(dict(row)) for row in rows]
 
@@ -624,6 +650,37 @@ async def count_queued(conn: AsyncConnection) -> int:
     """
     query = select(func.count()).select_from(runs).where(runs.c.status == RunStatus.QUEUED.value)
     return (await conn.execute(query)).scalar_one()
+
+
+async def count_runs_since(conn: AsyncConnection, since: datetime, owner_id: UUID | None = None) -> int:
+    """Count runs created at or after a moment, for the daily quotas.
+
+    Args:
+        conn: Open connection.
+        since: Start of the counting window (the start of the UTC day).
+        owner_id: Only this user's runs, when given; every run otherwise.
+
+    Returns:
+        Number of runs.
+    """
+    query = select(func.count()).select_from(runs).where(runs.c.created_at >= since)
+    if owner_id is not None:
+        query = query.where(runs.c.owner_id == owner_id)
+    return (await conn.execute(query)).scalar_one()
+
+
+async def get_run_owner(conn: AsyncConnection, run_id: UUID) -> tuple[bool, UUID | None]:
+    """Look up who owns a run.
+
+    Args:
+        conn: Open connection.
+        run_id: Run ID.
+
+    Returns:
+        ``(exists, owner_id)``; ``owner_id`` is None for a run without an owner.
+    """
+    row = (await conn.execute(select(runs.c.owner_id).where(runs.c.id == run_id))).first()
+    return (False, None) if row is None else (True, row.owner_id)
 
 
 async def get_run_statuses(conn: AsyncConnection, run_ids: list[UUID]) -> dict[UUID, RunRecord]:

@@ -1,0 +1,3870 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "BugProof",
+    "version": "0.10.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Health",
+        "description": "Liveness check: the process is up and serving requests. Never touches the database.",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Ready",
+        "description": "Readiness check: the database answers and its schema matches this version. 503 otherwise.",
+        "operationId": "ready_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Login Endpoint",
+        "description": "Start a GitHub login (open this URL in the browser, not with fetch).",
+        "operationId": "login_endpoint_auth_login_get",
+        "responses": {
+          "302": {
+            "description": "Successful Response"
+          }
+        }
+      }
+    },
+    "/auth/callback": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Callback Endpoint",
+        "description": "GitHub sends the browser here after the login; on success the session cookie is set.",
+        "operationId": "callback_endpoint_auth_callback_get",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Code"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Me Endpoint",
+        "description": "Who is logged in, plus the CSRF token to send back on every POST.",
+        "operationId": "me_endpoint_auth_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Logout Endpoint",
+        "description": "End the session and clear the cookie.",
+        "operationId": "logout_endpoint_auth_logout_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/inspect": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Inspect Repository",
+        "description": "Check a repository through the GitHub API without downloading it (login required: it spends the server's\nGitHub quota).",
+        "operationId": "inspect_repository_repos_inspect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoFetchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoInspection"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Create Run Endpoint",
+        "description": "Start a run for a repository commit, or return your recent run of the same commit (idempotent). Counts\nagainst your daily quota (429 `quota_exceeded` when used up); a reused run does not.",
+        "operationId": "create_run_endpoint_runs_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunOut"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "A recent run of the same commit was reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "List Runs Endpoint",
+        "description": "List your runs newest first, with cursor pagination (admins see every run).",
+        "operationId": "list_runs_endpoint_runs_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Page size; the server caps it.",
+              "title": "Limit"
+            },
+            "description": "Page size; the server caps it."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "next_cursor from the previous page.",
+              "title": "Cursor"
+            },
+            "description": "next_cursor from the previous page."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/RunStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/quota": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Quota Endpoint",
+        "description": "How many runs you started today and how many are left (UTC day).",
+        "operationId": "get_quota_endpoint_runs_quota_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Run Endpoint",
+        "description": "Get one run.",
+        "operationId": "get_run_endpoint_runs__run_id__get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/events": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Stream Run Events Endpoint",
+        "description": "Stream a run's progress events (SSE); resumes after `Last-Event-ID` and ends when the run is finished.",
+        "operationId": "stream_run_events_endpoint_runs__run_id__events_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start after this event seq (first connection).",
+              "title": "After"
+            },
+            "description": "Start after this event seq (first connection)."
+          },
+          {
+            "name": "last-event-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sent by EventSource on reconnect.",
+              "title": "Last-Event-Id"
+            },
+            "description": "Sent by EventSource on reconnect."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/map": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Run Map Endpoint",
+        "description": "Get the repo map of a finished run, plus a token-budgeted text rendering.",
+        "operationId": "get_run_map_endpoint_runs__run_id__map_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "budget",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Token budget for `rendered`; the server caps it.",
+              "title": "Budget"
+            },
+            "description": "Token budget for `rendered`; the server caps it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunMapOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/baseline": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Run Baseline Endpoint",
+        "description": "Get the result of running the repository's own tests in the sandbox, before any change.",
+        "operationId": "get_run_baseline_endpoint_runs__run_id__baseline_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TestOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only test cases with this outcome.",
+              "title": "Outcome"
+            },
+            "description": "Only test cases with this outcome."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BaselineOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/findings": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Run Findings Endpoint",
+        "description": "List a run's findings: scan leads (most severe first), then the agent's hypotheses. Only `confirmed` findings\nare proven by a failing test.",
+        "operationId": "get_run_findings_endpoint_runs__run_id__findings_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Page size; the server caps it.",
+              "title": "Limit"
+            },
+            "description": "Page size; the server caps it."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "next_cursor from the previous page.",
+              "title": "Cursor"
+            },
+            "description": "next_cursor from the previous page."
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Severity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only findings of this severity.",
+              "title": "Severity"
+            },
+            "description": "Only findings of this severity."
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ScanTool"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only findings of this scanner.",
+              "title": "Tool"
+            },
+            "description": "Only findings of this scanner."
+          },
+          {
+            "name": "rule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 40,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this rule ID.",
+              "title": "Rule"
+            },
+            "description": "Only this rule ID."
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FindingSource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only scanner leads or only agent findings.",
+              "title": "Source"
+            },
+            "description": "Only scanner leads or only agent findings."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FindingStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this status, for example `confirmed`.",
+              "title": "Status"
+            },
+            "description": "Only this status, for example `confirmed`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/findings/{seq}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Run Finding Endpoint",
+        "description": "Get one finding with its proof: the generated repro test, its failure output and the cited evidence.",
+        "operationId": "get_run_finding_endpoint_runs__run_id__findings__seq__get",
+        "parameters": [
+          {
+            "name": "seq",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Seq"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/report": {
+      "get": {
+        "tags": [
+          "report"
+        ],
+        "summary": "Get Run Report Endpoint",
+        "description": "Get the report of a finished run: confirmed and fixed bugs with their evidence, failing test and patch,\nconfirmed bugs without a fix, rejected hypotheses and unverified suggestions. 409 until the run is done.",
+        "operationId": "get_run_report_endpoint_runs__run_id__report_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ReportFormat",
+              "description": "`json` or `markdown`.",
+              "default": "json"
+            },
+            "description": "`json` or `markdown`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The report as JSON, or as Markdown with `format=markdown`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunReport"
+                }
+              },
+              "text/markdown": {}
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/approve": {
+      "post": {
+        "tags": [
+          "publish"
+        ],
+        "summary": "Approve Run Endpoint",
+        "description": "Approve your run's fixes: the worker then pushes `bugproof/<run-id>` and opens a draft pull request.\nApproving again returns the same publication. Needs the `X-CSRF-Token` header.",
+        "operationId": "approve_run_endpoint_runs__run_id__approve_post",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicationOut"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already publishing or published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicationOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/reject": {
+      "post": {
+        "tags": [
+          "publish"
+        ],
+        "summary": "Reject Run Endpoint",
+        "description": "Reject your run's fixes: nothing is published and the run ends `rejected`. Needs the `X-CSRF-Token`\nheader.",
+        "operationId": "reject_run_endpoint_runs__run_id__reject_post",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RejectBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/publication": {
+      "get": {
+        "tags": [
+          "publish"
+        ],
+        "summary": "Get Run Publication Endpoint",
+        "description": "Get the publish job of an approved run: status, branch, commit and draft pull request.",
+        "operationId": "get_run_publication_endpoint_runs__run_id__publication_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicationOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActualKind": {
+        "type": "string",
+        "enum": [
+          "returns",
+          "raises"
+        ],
+        "title": "ActualKind"
+      },
+      "AgentPhase": {
+        "type": "string",
+        "enum": [
+          "verify",
+          "done"
+        ],
+        "title": "AgentPhase"
+      },
+      "AgentSummary": {
+        "properties": {
+          "phase": {
+            "$ref": "#/components/schemas/AgentPhase"
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skipped_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skipped Reason"
+          },
+          "hypotheses": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hypotheses",
+            "default": 0
+          },
+          "dropped": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Dropped",
+            "default": 0
+          },
+          "selected": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Selected",
+            "default": 0
+          },
+          "confirmed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Confirmed",
+            "default": 0
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Rejected",
+            "default": 0
+          },
+          "unverified": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unverified",
+            "default": 0
+          },
+          "fixed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fixed",
+            "default": 0
+          },
+          "fix_failed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fix Failed",
+            "default": 0
+          },
+          "fix_flagged": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fix Flagged",
+            "default": 0
+          },
+          "fix_stop_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llm_calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Llm Calls",
+            "default": 0
+          },
+          "tokens_used": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Tokens Used",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "phase"
+        ],
+        "title": "AgentSummary"
+      },
+      "BaselineOut": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BaselineStatus",
+            "description": "Repository outcome of installing and running its own tests."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why the baseline stopped early, when it did."
+          },
+          "python": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Python"
+          },
+          "image_id": {
+            "type": "string",
+            "title": "Image Id"
+          },
+          "install_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Install Sources"
+          },
+          "install_exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Install Exit Code"
+          },
+          "install_duration_s": {
+            "type": "number",
+            "title": "Install Duration S"
+          },
+          "install_output": {
+            "type": "string",
+            "title": "Install Output",
+            "description": "Start and end of the install output (capped)."
+          },
+          "test_exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Exit Code"
+          },
+          "test_duration_s": {
+            "type": "number",
+            "title": "Test Duration S"
+          },
+          "test_output": {
+            "type": "string",
+            "title": "Test Output",
+            "description": "Start and end of the pytest output (capped)."
+          },
+          "output_bytes": {
+            "type": "integer",
+            "title": "Output Bytes",
+            "description": "Total pytest output size, including what was cut."
+          },
+          "output_truncated": {
+            "type": "boolean",
+            "title": "Output Truncated"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "passed": {
+            "type": "integer",
+            "title": "Passed"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "errors": {
+            "type": "integer",
+            "title": "Errors"
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped"
+          },
+          "tests": {
+            "items": {
+              "$ref": "#/components/schemas/TestCaseResult"
+            },
+            "type": "array",
+            "title": "Tests",
+            "description": "Stored test cases, filtered by `outcome` when given."
+          },
+          "tests_truncated": {
+            "type": "boolean",
+            "title": "Tests Truncated",
+            "description": "True when more test cases ran than were stored."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "commit_sha",
+          "status",
+          "image_id",
+          "install_sources",
+          "install_duration_s",
+          "install_output",
+          "test_duration_s",
+          "test_output",
+          "output_bytes",
+          "output_truncated",
+          "total",
+          "passed",
+          "failed",
+          "errors",
+          "skipped",
+          "tests",
+          "tests_truncated",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "BaselineOut"
+      },
+      "BaselineStatus": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "failed",
+          "no_tests",
+          "collection_error",
+          "timeout",
+          "oom",
+          "install_failed",
+          "install_timeout",
+          "report_missing",
+          "report_invalid",
+          "report_too_large",
+          "pytest_error",
+          "unsupported_python",
+          "repo_too_large"
+        ],
+        "title": "BaselineStatus"
+      },
+      "CitedEvidence": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/EvidenceKind"
+          },
+          "file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation"
+          },
+          "cited_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cited Text",
+            "description": "The repository's own text at file:line."
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "explanation"
+        ],
+        "title": "CitedEvidence"
+      },
+      "EvidenceKind": {
+        "type": "string",
+        "enum": [
+          "docstring",
+          "type_hint",
+          "test",
+          "comment",
+          "readme",
+          "language_rule"
+        ],
+        "title": "EvidenceKind"
+      },
+      "FileOutline": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Lines"
+          },
+          "code_lines": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Code Lines"
+          },
+          "complexity": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Complexity"
+          },
+          "is_test": {
+            "type": "boolean",
+            "title": "Is Test"
+          },
+          "has_syntax_errors": {
+            "type": "boolean",
+            "title": "Has Syntax Errors"
+          },
+          "symbols": {
+            "items": {
+              "$ref": "#/components/schemas/Symbol"
+            },
+            "type": "array",
+            "title": "Symbols"
+          },
+          "imports": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Imports"
+          },
+          "external_imports": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "External Imports"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "lines",
+          "code_lines",
+          "complexity",
+          "is_test",
+          "has_syntax_errors"
+        ],
+        "title": "FileOutline"
+      },
+      "FindingDetail": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Seq",
+            "description": "Position in the run's list; scanner findings are ordered most severe first."
+          },
+          "source": {
+            "$ref": "#/components/schemas/FindingSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FindingStatus"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanTool"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Id"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "file_path": {
+            "type": "string",
+            "title": "File Path"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "description": "Scanner message, or the agent's claim. Only status `confirmed` means a failing test proved it."
+          },
+          "details": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Details"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FindingEvidenceOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verification record; null for scan leads."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FindingFixOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fixer record; null when no fix was attempted."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "status",
+          "severity",
+          "file_path",
+          "title",
+          "created_at"
+        ],
+        "title": "FindingDetail"
+      },
+      "FindingEvidenceOut": {
+        "properties": {
+          "hypothesis": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Hypothesis",
+            "description": "The agent's hypothesis, including its cited evidence."
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rank"
+          },
+          "selected": {
+            "type": "boolean",
+            "title": "Selected",
+            "description": "Whether the hypothesis was picked for verification."
+          },
+          "verdict_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict Reason",
+            "description": "Why it was rejected, when it was."
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure",
+            "description": "How the repro test failed (kind, actual value)."
+          },
+          "cited_evidence": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cited Evidence",
+            "description": "Evidence with the repository's own text at each cited file:line."
+          },
+          "repro_test": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repro Test",
+            "description": "The generated pytest file."
+          },
+          "verify_output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verify Output",
+            "description": "The repro test's failure output (capped)."
+          },
+          "verify_attempts": {
+            "type": "integer",
+            "title": "Verify Attempts",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "hypothesis",
+          "selected"
+        ],
+        "title": "FindingEvidenceOut"
+      },
+      "FindingFixOut": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`fixed` when a patch passed the repro and the full suite, else `failed`."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why the last attempt failed, when it did."
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "edits": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Edits",
+            "description": "Accepted search/replace edits, in order."
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diff",
+            "description": "Unified diff of the accepted patch."
+          },
+          "rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rationale"
+          },
+          "suite": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite",
+            "description": "Full suite after the patch, compared to the baseline."
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "Review hints, e.g. a patch that may special-case."
+          },
+          "output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output",
+            "description": "Failure output of the last failed attempt (capped)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "FindingFixOut"
+      },
+      "FindingOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Seq",
+            "description": "Position in the run's list; scanner findings are ordered most severe first."
+          },
+          "source": {
+            "$ref": "#/components/schemas/FindingSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FindingStatus"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanTool"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Id"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "file_path": {
+            "type": "string",
+            "title": "File Path"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "description": "Scanner message, or the agent's claim. Only status `confirmed` means a failing test proved it."
+          },
+          "details": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Details"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "status",
+          "severity",
+          "file_path",
+          "title",
+          "created_at"
+        ],
+        "title": "FindingOut"
+      },
+      "FindingPage": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "scan": {
+            "$ref": "#/components/schemas/ScanSummary",
+            "description": "Scan status per tool and counts over every distinct finding."
+          },
+          "agent_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Summary",
+            "description": "Agent progress, as on the run."
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FindingOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Pass as `cursor` to get the next page; null on the last page."
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "commit_sha",
+          "scan",
+          "items"
+        ],
+        "title": "FindingPage"
+      },
+      "FindingSource": {
+        "type": "string",
+        "enum": [
+          "scanner",
+          "agent"
+        ],
+        "title": "FindingSource"
+      },
+      "FindingStatus": {
+        "type": "string",
+        "enum": [
+          "unverified",
+          "confirmed",
+          "rejected",
+          "fixed"
+        ],
+        "title": "FindingStatus"
+      },
+      "FixReason": {
+        "type": "string",
+        "enum": [
+          "invalid_output",
+          "patch_invalid",
+          "repro_still_fails",
+          "regression",
+          "suite_broken",
+          "env_tampered",
+          "stopped"
+        ],
+        "title": "FixReason"
+      },
+      "FixStatus": {
+        "type": "string",
+        "enum": [
+          "fixed",
+          "failed"
+        ],
+        "title": "FixStatus"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok",
+            "title": "Status",
+            "default": "ok"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "title": "HealthResponse"
+      },
+      "Hotspot": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "fan_in": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fan In"
+          },
+          "complexity": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Complexity"
+          },
+          "code_lines": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Code Lines"
+          },
+          "tested": {
+            "type": "boolean",
+            "title": "Tested"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "score",
+          "fan_in",
+          "complexity",
+          "code_lines",
+          "tested"
+        ],
+        "title": "Hotspot"
+      },
+      "InspectionWarning": {
+        "type": "string",
+        "enum": [
+          "no_test_files",
+          "no_dependency_files",
+          "archived"
+        ],
+        "title": "InspectionWarning"
+      },
+      "MeOut": {
+        "properties": {
+          "login": {
+            "type": "string",
+            "title": "Login"
+          },
+          "github_id": {
+            "type": "integer",
+            "title": "Github Id"
+          },
+          "is_admin": {
+            "type": "boolean",
+            "title": "Is Admin"
+          },
+          "csrf_token": {
+            "type": "string",
+            "title": "Csrf Token",
+            "description": "Send it back as `X-CSRF-Token` on every POST."
+          },
+          "publish_enabled": {
+            "type": "boolean",
+            "title": "Publish Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "login",
+          "github_id",
+          "is_admin",
+          "csrf_token",
+          "publish_enabled"
+        ],
+        "title": "MeOut"
+      },
+      "PredictedActual": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ActualKind",
+            "description": "Whether the buggy code returns a wrong value or raises."
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Value",
+            "description": "For returns: the Python repr of the wrong value it returns. For raises: the exception class name."
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "value"
+        ],
+        "title": "PredictedActual"
+      },
+      "PublicationOut": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "run_status": {
+            "$ref": "#/components/schemas/RunStatus",
+            "description": "The run's status after this request."
+          },
+          "status": {
+            "$ref": "#/components/schemas/PublicationStatus",
+            "description": "Publish job status: queued, running, done or failed."
+          },
+          "repo_full_name": {
+            "type": "string",
+            "title": "Repo Full Name"
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "description": "Always `bugproof/<run-id>`; never the default branch."
+          },
+          "base_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Branch",
+            "description": "The default branch the draft PR targets."
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "First approval; also the commit's author and committer date."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "run_status",
+          "status",
+          "repo_full_name",
+          "branch",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "PublicationOut"
+      },
+      "PublicationStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "done",
+          "failed"
+        ],
+        "title": "PublicationStatus"
+      },
+      "QuotaOut": {
+        "properties": {
+          "used_today": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Used Today"
+          },
+          "per_day": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Day",
+            "description": "Runs a user may start per UTC day; null means no limit."
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining",
+            "description": "Runs left today; null means no limit."
+          },
+          "resets_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Resets At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "used_today",
+          "per_day",
+          "remaining",
+          "resets_at"
+        ],
+        "title": "QuotaOut"
+      },
+      "ReadinessChecks": {
+        "properties": {
+          "database": {
+            "type": "string",
+            "const": "ok",
+            "title": "Database",
+            "default": "ok"
+          },
+          "schema_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_revision"
+        ],
+        "title": "ReadinessChecks"
+      },
+      "ReadinessResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ready",
+            "title": "Status",
+            "default": "ready"
+          },
+          "checks": {
+            "$ref": "#/components/schemas/ReadinessChecks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "checks"
+        ],
+        "title": "ReadinessResponse"
+      },
+      "RejectBody": {
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 5000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why the fixes are not published."
+          }
+        },
+        "type": "object",
+        "title": "RejectBody"
+      },
+      "RepoFetchRequest": {
+        "properties": {
+          "repo_url": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 19,
+            "title": "Repo Url",
+            "examples": [
+              "https://github.com/pallets/itsdangerous"
+            ]
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref",
+            "description": "Branch, tag or commit SHA. Defaults to the default branch."
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo_url"
+        ],
+        "title": "RepoFetchRequest"
+      },
+      "RepoInspection": {
+        "properties": {
+          "metadata": {
+            "$ref": "#/components/schemas/RepoMetadata"
+          },
+          "ref": {
+            "type": "string",
+            "title": "Ref"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/TreeStats"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/InspectionWarning"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "metadata",
+          "ref",
+          "commit_sha",
+          "stats"
+        ],
+        "title": "RepoInspection"
+      },
+      "RepoMap": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "title": "Schema Version",
+            "default": 1
+          },
+          "stats": {
+            "$ref": "#/components/schemas/RepoMapStats"
+          },
+          "hotspots": {
+            "items": {
+              "$ref": "#/components/schemas/Hotspot"
+            },
+            "type": "array",
+            "title": "Hotspots"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/FileOutline"
+            },
+            "type": "array",
+            "title": "Files"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/SkippedFile"
+            },
+            "type": "array",
+            "title": "Skipped"
+          },
+          "external_dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "External Dependencies"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stats"
+        ],
+        "title": "RepoMap"
+      },
+      "RepoMapStats": {
+        "properties": {
+          "python_files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Python Files"
+          },
+          "parsed_files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Parsed Files"
+          },
+          "skipped_files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Skipped Files"
+          },
+          "files_with_syntax_errors": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files With Syntax Errors"
+          },
+          "test_files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Test Files"
+          },
+          "total_lines": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Lines"
+          },
+          "import_edges": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Import Edges"
+          }
+        },
+        "type": "object",
+        "required": [
+          "python_files",
+          "parsed_files",
+          "skipped_files",
+          "files_with_syntax_errors",
+          "test_files",
+          "total_lines",
+          "import_edges"
+        ],
+        "title": "RepoMapStats"
+      },
+      "RepoMetadata": {
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "title": "Full Name"
+          },
+          "default_branch": {
+            "type": "string",
+            "title": "Default Branch"
+          },
+          "is_private": {
+            "type": "boolean",
+            "title": "Is Private"
+          },
+          "is_archived": {
+            "type": "boolean",
+            "title": "Is Archived"
+          },
+          "is_fork": {
+            "type": "boolean",
+            "title": "Is Fork"
+          },
+          "size_kb": {
+            "type": "integer",
+            "title": "Size Kb"
+          },
+          "primary_language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Primary Language"
+          },
+          "clone_url": {
+            "type": "string",
+            "title": "Clone Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "full_name",
+          "default_branch",
+          "is_private",
+          "is_archived",
+          "is_fork",
+          "size_kb",
+          "primary_language",
+          "clone_url"
+        ],
+        "title": "RepoMetadata"
+      },
+      "ReportBaseline": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/BaselineStatus"
+          },
+          "python": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Python"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "passed": {
+            "type": "integer",
+            "title": "Passed",
+            "default": 0
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed",
+            "default": 0
+          },
+          "errors": {
+            "type": "integer",
+            "title": "Errors",
+            "default": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ReportBaseline"
+      },
+      "ReportBug": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "file": {
+            "type": "string",
+            "title": "File"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "function": {
+            "type": "string",
+            "title": "Function"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "claim": {
+            "type": "string",
+            "title": "Claim"
+          },
+          "expected": {
+            "type": "string",
+            "title": "Expected"
+          },
+          "predicted_actual": {
+            "$ref": "#/components/schemas/PredictedActual"
+          },
+          "observed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed",
+            "description": "The actual value or exception the failing test showed."
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/CitedEvidence"
+            },
+            "type": "array",
+            "title": "Evidence",
+            "description": "Why the expected behavior is right, with the repo's own text."
+          },
+          "repro_test": {
+            "type": "string",
+            "title": "Repro Test",
+            "description": "The generated test that fails on the original code."
+          },
+          "failure_output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Output",
+            "description": "How the test failed on the original code (capped)."
+          },
+          "verify_attempts": {
+            "type": "integer",
+            "title": "Verify Attempts",
+            "default": 0
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReportFix"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The fixer's outcome; null when no fix was attempted."
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "file",
+          "function",
+          "severity",
+          "claim",
+          "expected",
+          "predicted_actual",
+          "evidence",
+          "repro_test"
+        ],
+        "title": "ReportBug"
+      },
+      "ReportCounts": {
+        "properties": {
+          "fixed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Fixed",
+            "description": "Confirmed by a failing test and fixed without regressions."
+          },
+          "confirmed_not_fixed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Confirmed Not Fixed",
+            "description": "Confirmed by a failing test, no accepted fix."
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Rejected"
+          },
+          "unverified": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Unverified",
+            "description": "Agent hypotheses not verified plus static scan leads."
+          },
+          "flagged_fixes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Flagged Fixes",
+            "description": "Fixes with review warnings."
+          }
+        },
+        "type": "object",
+        "required": [
+          "fixed",
+          "confirmed_not_fixed",
+          "rejected",
+          "unverified",
+          "flagged_fixes"
+        ],
+        "title": "ReportCounts"
+      },
+      "ReportFix": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/FixStatus"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FixReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diff"
+          },
+          "rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rationale"
+          },
+          "suite": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuiteCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Full suite with the patch, compared to the baseline."
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "Review hints, e.g. a patch that may special-case."
+          },
+          "output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output",
+            "description": "What went wrong with the last failed attempt."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ReportFix"
+      },
+      "ReportFormat": {
+        "type": "string",
+        "enum": [
+          "json",
+          "markdown"
+        ],
+        "title": "ReportFormat"
+      },
+      "ReportRejected": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "file": {
+            "type": "string",
+            "title": "File"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "function": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Function"
+          },
+          "claim": {
+            "type": "string",
+            "title": "Claim"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why the verifier rejected it, e.g. `unexpected_failure`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "file",
+          "claim"
+        ],
+        "title": "ReportRejected"
+      },
+      "ReportSuggestion": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "source": {
+            "$ref": "#/components/schemas/FindingSource"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool"
+          },
+          "rule_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Id"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "file": {
+            "type": "string",
+            "title": "File"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "description": "Why it is unverified."
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "source",
+          "severity",
+          "file",
+          "title",
+          "note"
+        ],
+        "title": "ReportSuggestion"
+      },
+      "RunCreate": {
+        "properties": {
+          "repo_url": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 19,
+            "title": "Repo Url",
+            "examples": [
+              "https://github.com/pallets/itsdangerous"
+            ]
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref",
+            "description": "Branch, tag or commit SHA. Defaults to the default branch."
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo_url"
+        ],
+        "title": "RunCreate"
+      },
+      "RunMapOut": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "schema_version": {
+            "type": "integer",
+            "title": "Schema Version"
+          },
+          "budget": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Budget"
+          },
+          "estimated_tokens": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Estimated Tokens"
+          },
+          "rendered": {
+            "type": "string",
+            "title": "Rendered",
+            "description": "Token-budgeted text map, as the agents will see it."
+          },
+          "map": {
+            "$ref": "#/components/schemas/RepoMap"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "commit_sha",
+          "schema_version",
+          "budget",
+          "estimated_tokens",
+          "rendered",
+          "map"
+        ],
+        "title": "RunMapOut"
+      },
+      "RunOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "title": "Repo Full Name"
+          },
+          "repo_url": {
+            "type": "string",
+            "title": "Repo Url"
+          },
+          "ref": {
+            "type": "string",
+            "title": "Ref"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "agent_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Summary",
+            "description": "Agent progress: phase, counts of confirmed, rejected and unverified bugs, why it stopped."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "repo_full_name",
+          "repo_url",
+          "ref",
+          "commit_sha",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "RunOut"
+      },
+      "RunPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Pass as `cursor` to get the next page; null on the last page."
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "RunPage"
+      },
+      "RunReport": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "title": "Repo Full Name"
+          },
+          "repo_url": {
+            "type": "string",
+            "title": "Repo Url"
+          },
+          "commit_sha": {
+            "type": "string",
+            "title": "Commit Sha"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "bugproof_version": {
+            "type": "string",
+            "title": "Bugproof Version"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ReportCounts"
+          },
+          "baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReportBaseline"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fixed": {
+            "items": {
+              "$ref": "#/components/schemas/ReportBug"
+            },
+            "type": "array",
+            "title": "Fixed",
+            "description": "Confirmed bugs with an accepted fix, most severe first."
+          },
+          "confirmed": {
+            "items": {
+              "$ref": "#/components/schemas/ReportBug"
+            },
+            "type": "array",
+            "title": "Confirmed",
+            "description": "Confirmed bugs without an accepted fix, most severe first."
+          },
+          "rejected": {
+            "items": {
+              "$ref": "#/components/schemas/ReportRejected"
+            },
+            "type": "array",
+            "title": "Rejected",
+            "description": "Hypotheses the verifier disproved."
+          },
+          "unverified": {
+            "items": {
+              "$ref": "#/components/schemas/ReportSuggestion"
+            },
+            "type": "array",
+            "title": "Unverified",
+            "description": "Unproven agent hypotheses, then static scan leads."
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "repo_full_name",
+          "repo_url",
+          "commit_sha",
+          "bugproof_version",
+          "counts",
+          "fixed",
+          "confirmed",
+          "rejected",
+          "unverified"
+        ],
+        "title": "RunReport"
+      },
+      "RunStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "done",
+          "failed",
+          "awaiting_approval",
+          "publishing",
+          "published",
+          "publish_failed",
+          "rejected"
+        ],
+        "title": "RunStatus"
+      },
+      "ScanStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "partial",
+          "failed",
+          "skipped"
+        ],
+        "title": "ScanStatus"
+      },
+      "ScanSummary": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/ScanStatus"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "image_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Id"
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Files",
+            "description": "Python files scanned.",
+            "default": 0
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/ToolRun"
+            },
+            "type": "array",
+            "title": "Tools"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total",
+            "description": "Distinct findings, before the storage cap.",
+            "default": 0
+          },
+          "stored": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Stored",
+            "default": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "by_severity": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/Severity"
+            },
+            "type": "object",
+            "title": "By Severity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ScanSummary"
+      },
+      "ScanTool": {
+        "type": "string",
+        "enum": [
+          "ruff",
+          "bandit"
+        ],
+        "title": "ScanTool"
+      },
+      "Severity": {
+        "type": "string",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "title": "Severity"
+      },
+      "SkipReason": {
+        "type": "string",
+        "enum": [
+          "too_large",
+          "binary",
+          "decode_error",
+          "generated",
+          "file_limit",
+          "unreadable",
+          "not_regular"
+        ],
+        "title": "SkipReason"
+      },
+      "SkippedFile": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/SkipReason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "reason"
+        ],
+        "title": "SkippedFile"
+      },
+      "StopReason": {
+        "type": "string",
+        "enum": [
+          "token_budget",
+          "llm_call_limit",
+          "deadline",
+          "sandbox_unusable"
+        ],
+        "title": "StopReason"
+      },
+      "SuiteCheck": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why the suite could not be compared, when it could not."
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total",
+            "default": 0
+          },
+          "passed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Passed",
+            "default": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Failed",
+            "default": 0
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Errors",
+            "default": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Skipped",
+            "default": 0
+          },
+          "baseline_passed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Baseline Passed",
+            "default": 0
+          },
+          "new_failures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "New Failures",
+            "description": "Tests failing now that did not fail before."
+          },
+          "lost_passes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Lost Passes",
+            "description": "Tests that passed in the baseline and now fail, skip or are missing."
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "SuiteCheck"
+      },
+      "Symbol": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SymbolKind"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "signature": {
+            "type": "string",
+            "title": "Signature"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Line"
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "End Line"
+          },
+          "complexity": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Complexity"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Symbol"
+            },
+            "type": "array",
+            "title": "Children"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "signature",
+          "line",
+          "end_line",
+          "complexity"
+        ],
+        "title": "Symbol"
+      },
+      "SymbolKind": {
+        "type": "string",
+        "enum": [
+          "class",
+          "function",
+          "method"
+        ],
+        "title": "SymbolKind"
+      },
+      "TestCaseResult": {
+        "properties": {
+          "nodeid": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Nodeid"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/TestOutcome"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Duration Ms",
+            "default": 0
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "details": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details"
+          }
+        },
+        "type": "object",
+        "required": [
+          "nodeid",
+          "outcome"
+        ],
+        "title": "TestCaseResult"
+      },
+      "TestOutcome": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "failed",
+          "error",
+          "skipped"
+        ],
+        "title": "TestOutcome"
+      },
+      "ToolRun": {
+        "properties": {
+          "tool": {
+            "$ref": "#/components/schemas/ScanTool"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ToolStatus"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Code"
+          },
+          "duration_s": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Duration S",
+            "default": 0.0
+          },
+          "found": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Found",
+            "description": "Findings the tool reported that passed validation.",
+            "default": 0
+          },
+          "dropped": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Dropped",
+            "description": "Entries rejected as malformed or pointing outside the repo.",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "tool",
+          "status"
+        ],
+        "title": "ToolRun"
+      },
+      "ToolStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "timeout",
+          "failed",
+          "output_too_large",
+          "invalid_output"
+        ],
+        "title": "ToolStatus"
+      },
+      "TreeStats": {
+        "properties": {
+          "total_files": {
+            "type": "integer",
+            "title": "Total Files"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "title": "Total Bytes"
+          },
+          "python_files": {
+            "type": "integer",
+            "title": "Python Files"
+          },
+          "test_files": {
+            "type": "integer",
+            "title": "Test Files"
+          },
+          "has_ci_workflows": {
+            "type": "boolean",
+            "title": "Has Ci Workflows"
+          },
+          "dependency_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Dependency Files"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total_files",
+          "total_bytes",
+          "python_files",
+          "test_files",
+          "has_ci_workflows",
+          "dependency_files",
+          "truncated"
+        ],
+        "title": "TreeStats"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}

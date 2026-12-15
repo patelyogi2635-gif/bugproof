@@ -35,6 +35,7 @@ from app.runs.model import EventType, FindingStatus, RunRecord
 from app.runs.repository import findings, insert_run, list_events
 from app.worker.controller import agent_store, checkpoint_scan, claim_one
 from tests.agent.fakes import CHUNK_HYPOTHESIS, CHUNK_REPRO, WRONG_EXPECTATION_HYPOTHESIS, agent_settings, seeded_map
+from tests.auth.helpers import act_as_admin
 from tests.repos.github_fakes import build_settings
 from tests.runs.test_run_findings import planted_findings
 from tests.scanners.fakes import scan_report_of
@@ -49,7 +50,8 @@ def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
 
 
 @pytest.fixture
-async def api(app: FastAPI, db_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+async def api(app: FastAPI, db_engine: AsyncEngine, settings: Settings) -> AsyncIterator[AsyncClient]:
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 

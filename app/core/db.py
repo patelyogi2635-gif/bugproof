@@ -59,6 +59,7 @@ def load_all_tables() -> MetaData:
     Returns:
         The shared MetaData with every table.
     """
+    import_module("app.auth.repository")
     import_module("app.runs.repository")
     import_module("app.repomap.repository")
     import_module("app.sandbox.repository")

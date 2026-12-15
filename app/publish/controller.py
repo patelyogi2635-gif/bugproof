@@ -2,7 +2,6 @@ import ast
 import asyncio
 import base64
 import binascii
-import hmac
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -19,6 +18,7 @@ from app.agent.controller import PROVEN, fix_order
 from app.agent.fixes import apply_edit, unified_diff
 from app.agent.model import CodeEdit, FixStatus, HypothesisRecord
 from app.agent.repository import load_agent_progress
+from app.auth.model import CurrentUser
 from app.core.config import Settings
 from app.core.db import transaction
 from app.core.errors import AppError, ErrorCode
@@ -46,7 +46,6 @@ from app.runs.repository import append_event, get_run, transition_status
 
 logger = logging.getLogger(__name__)
 
-APPROVAL_HEADER = "X-BugProof-Approval-Token"
 BRANCH_PREFIX = "bugproof/"
 REPRO_DIR = "tests/bugproof"
 REPRO_NAME = "test_bugproof_{seq}.py"
@@ -60,7 +59,6 @@ COMMIT_LINE_CHARS = 120
 SHORT_SHA = 12
 PULLS_PAGE = "10"
 NOT_ENABLED_MESSAGE = "Publishing is disabled on this server"
-BAD_TOKEN_MESSAGE = "Missing or wrong approval token"
 
 Clock = Callable[[], float]
 Saver = Callable[[dict[str, Any]], Awaitable[None]]
@@ -111,26 +109,6 @@ def ensure_publish_allowed(full_name: str, settings: Settings) -> None:
         )
 
 
-def check_approval_token(provided: str | None, settings: Settings) -> None:
-    """Check the approval header in constant time. The token is never logged or echoed.
-
-    Args:
-        provided: Value of the ``X-BugProof-Approval-Token`` header, if sent.
-        settings: Application settings (``publish_enabled``, ``publish_approval_token``).
-
-    Raises:
-        AppError: PUBLISH_DISABLED (403) when publishing is off, since there is then no token to compare with;
-            UNAUTHORIZED (401) when the header is missing or wrong.
-    """
-    expected = settings.publish_approval_token
-    if not settings.publish_enabled or expected is None:
-        raise AppError(ErrorCode.PUBLISH_DISABLED, NOT_ENABLED_MESSAGE)
-    if provided is None or not hmac.compare_digest(
-        provided.encode("utf-8"), expected.get_secret_value().encode("utf-8")
-    ):
-        raise AppError(ErrorCode.UNAUTHORIZED, BAD_TOKEN_MESSAGE, {"header": APPROVAL_HEADER})
-
-
 def completion_status(fixed: int, full_name: str, settings: Settings) -> RunStatus:
     """Choose how a finished analysis ends: waiting for approval only when there is something it could publish.
 
@@ -163,7 +141,7 @@ def to_publication_out(publication: PublicationRecord, run_status: RunStatus) ->
 
 
 async def approve_run(
-    engine: AsyncEngine, run_id: UUID, approval_token: str | None, settings: Settings
+    engine: AsyncEngine, run_id: UUID, user: CurrentUser, settings: Settings
 ) -> tuple[PublicationOut, bool]:
     """Approve a run's fixes and queue its publish job; approving again returns the existing job (idempotent).
 
@@ -172,17 +150,18 @@ async def approve_run(
     Args:
         engine: Shared engine.
         run_id: Run ID.
-        approval_token: Value of the approval header.
+        user: User who approves; the router already checked that they own the run (or are an admin).
         settings: Application settings.
 
     Returns:
         The publication, and True when this call queued it (False when it was already publishing or published).
 
     Raises:
-        AppError: PUBLISH_DISABLED, UNAUTHORIZED, RUN_NOT_FOUND, REPO_NOT_ALLOWED, INVALID_RUN_TRANSITION (the run is
+        AppError: PUBLISH_DISABLED, RUN_NOT_FOUND, REPO_NOT_ALLOWED, INVALID_RUN_TRANSITION (the run is
             not waiting for approval), NOTHING_TO_PUBLISH.
     """
-    check_approval_token(approval_token, settings)
+    if not settings.publish_enabled:
+        raise AppError(ErrorCode.PUBLISH_DISABLED, NOT_ENABLED_MESSAGE)
     async with transaction(engine, settings) as conn:
         run = await lock_run(conn, run_id)
         if run is None:
@@ -207,19 +186,19 @@ async def approve_run(
         await append_event(
             conn, run_id, EventType.STATUS_CHANGED, {"status": RunStatus.PUBLISHING.value, "approved": True}
         )
-    logger.info("run_approved", extra={"run_id": str(run_id), "repo": run.repo_full_name})
+    logger.info("run_approved", extra={"run_id": str(run_id), "repo": run.repo_full_name, "user_id": str(user.id)})
     return to_publication_out(publication, record.status), True
 
 
 async def reject_run(
-    engine: AsyncEngine, run_id: UUID, approval_token: str | None, reason: str | None, settings: Settings
+    engine: AsyncEngine, run_id: UUID, user: CurrentUser, reason: str | None, settings: Settings
 ) -> RunOut:
     """Reject a run's fixes: nothing is published and the run ends ``rejected``.
 
     Args:
         engine: Shared engine.
         run_id: Run ID.
-        approval_token: Value of the approval header.
+        user: User who rejects; the router already checked that they own the run (or are an admin).
         reason: Optional reason, stored (flattened and capped) in the ``status_changed`` event.
         settings: Application settings.
 
@@ -227,9 +206,10 @@ async def reject_run(
         The rejected run.
 
     Raises:
-        AppError: PUBLISH_DISABLED, UNAUTHORIZED, RUN_NOT_FOUND, INVALID_RUN_TRANSITION.
+        AppError: PUBLISH_DISABLED, RUN_NOT_FOUND, INVALID_RUN_TRANSITION.
     """
-    check_approval_token(approval_token, settings)
+    if not settings.publish_enabled:
+        raise AppError(ErrorCode.PUBLISH_DISABLED, NOT_ENABLED_MESSAGE)
     async with transaction(engine, settings) as conn:
         run = await lock_run(conn, run_id)
         if run is None:
@@ -245,7 +225,7 @@ async def reject_run(
         if reason and reason.strip():
             data["reason"] = flat_text(reason, settings.publish_reject_reason_max_chars)
         await append_event(conn, run_id, EventType.STATUS_CHANGED, data)
-    logger.info("run_rejected", extra={"run_id": str(run_id)})
+    logger.info("run_rejected", extra={"run_id": str(run_id), "user_id": str(user.id)})
     return to_run_out(record)
 
 
@@ -337,7 +317,7 @@ def upstream_message(response: httpx.Response, settings: Settings) -> str:
     if not isinstance(message, str):
         return ""
     text = flat_text(message, settings.publish_upstream_message_max_chars)
-    for secret in (settings.publish_github_token, settings.github_token, settings.publish_approval_token):
+    for secret in (settings.publish_github_token, settings.github_token, settings.auth_github_client_secret):
         if secret is not None and secret.get_secret_value():
             text = text.replace(secret.get_secret_value(), "[redacted]")
     return text

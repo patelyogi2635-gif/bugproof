@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -7,6 +8,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.auth.model import CurrentUser
+from app.auth.routers import get_current_user
 from app.core.config import Settings
 from app.core.db import migration_head
 from app.main import create_app, lifespan
@@ -46,6 +49,9 @@ async def test_create_run_without_database_never_calls_github(
     calls: list[httpx.Request] = []
     async with fake_github_client(settings, scripted_handler(happy_routes(), calls)) as github_client:
         app.dependency_overrides[get_github_client] = lambda: github_client
+        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+            id=uuid4(), github_id=1, login="visitor", csrf_token="t" * 43
+        )
         response = await client.post("/runs", json={"repo_url": REPO_URL})
     app.dependency_overrides.clear()
 

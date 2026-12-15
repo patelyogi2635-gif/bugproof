@@ -216,7 +216,7 @@ def configured_secrets(settings: Settings) -> list[str]:
         settings: Application settings.
 
     Returns:
-        API keys, the GitHub read and publish tokens, the approval token, the database URL and its password, when
+        API keys, the GitHub read and publish tokens, the OAuth client secret, the database URL and its password, when
         at least ``MIN_SECRET_CHARS`` long.
     """
     found = [
@@ -226,7 +226,7 @@ def configured_secrets(settings: Settings) -> list[str]:
             settings.openrouter_api_key,
             settings.github_token,
             settings.publish_github_token,
-            settings.publish_approval_token,
+            settings.auth_github_client_secret,
             settings.database_url,
         )
         if value is not None

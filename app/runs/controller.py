@@ -5,13 +5,14 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.agent.repository import get_finding_with_evidence
+from app.auth.model import CurrentUser, QuotaOut
 from app.core.config import Settings
 from app.core.db import transaction
 from app.core.errors import RETRY_AFTER_DETAIL, AppError, ErrorCode
@@ -40,8 +41,10 @@ from app.runs.model import (
     RunStatus,
 )
 from app.runs.repository import (
+    GLOBAL_RUN_LOCK_KEY,
     append_event,
     count_queued,
+    count_runs_since,
     find_reusable_run,
     get_run,
     insert_run,
@@ -166,42 +169,152 @@ def resolve_page_size(limit: int | None, settings: Settings) -> int:
     return limit
 
 
+def utc_day_start(now: datetime) -> datetime:
+    """Return the start of the UTC day that contains ``now``; quotas count runs from there.
+
+    Args:
+        now: Aware datetime.
+
+    Returns:
+        Midnight UTC of that day.
+    """
+    return now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def build_quota(used: int, per_day: int | None, now: datetime) -> QuotaOut:
+    """Describe how many runs a user has left today.
+
+    Args:
+        used: Runs the user started today.
+        per_day: Daily limit, or None for no limit.
+        now: Current time.
+
+    Returns:
+        QuotaOut; ``remaining`` never goes below 0.
+    """
+    return QuotaOut(
+        used_today=used,
+        per_day=per_day,
+        remaining=None if per_day is None else max(per_day - used, 0),
+        resets_at=utc_day_start(now) + timedelta(days=1),
+    )
+
+
+def quota_exceeded(scope: str, limit: int, now: datetime) -> AppError:
+    """Build the error for a used-up daily quota, with Retry-After set to the next UTC midnight.
+
+    Args:
+        scope: ``user`` or ``global``.
+        limit: The limit that was reached.
+        now: Current time.
+
+    Returns:
+        AppError QUOTA_EXCEEDED.
+    """
+    resets_at = utc_day_start(now) + timedelta(days=1)
+    message = (
+        "You have used today's runs; try again tomorrow"
+        if scope == "user"
+        else "The demo has used today's runs for everyone; try again tomorrow"
+    )
+    return AppError(
+        ErrorCode.QUOTA_EXCEEDED,
+        message,
+        {
+            "scope": scope,
+            "limit": limit,
+            "resets_at": resets_at.isoformat(),
+            RETRY_AFTER_DETAIL: max(int((resets_at - now).total_seconds()), 1),
+        },
+    )
+
+
+async def ensure_run_quota(conn: AsyncConnection, user: CurrentUser, settings: Settings) -> None:
+    """Refuse a new run when the user's or everyone's daily quota is used up. Admins skip the per-user quota.
+
+    Args:
+        conn: Connection inside an open transaction. Holding the user's and the global creation lock makes the
+            count race-free; without them it is only a fast early check.
+        user: User who starts the run.
+        settings: Application settings (``runs_per_user_per_day``, ``runs_global_per_day``).
+
+    Raises:
+        AppError: QUOTA_EXCEEDED (429) with ``retry_after_s``.
+    """
+    now = datetime.now(UTC)
+    since = utc_day_start(now)
+    per_user = settings.runs_per_user_per_day
+    if per_user is not None and not user.is_admin and await count_runs_since(conn, since, user.id) >= per_user:
+        logger.info("run_quota_exceeded", extra={"scope": "user", "limit": per_user})
+        raise quota_exceeded("user", per_user, now)
+    total = settings.runs_global_per_day
+    if total is not None and await count_runs_since(conn, since) >= total:
+        logger.warning("run_quota_exceeded", extra={"scope": "global", "limit": total})
+        raise quota_exceeded("global", total, now)
+
+
+async def get_quota(engine: AsyncEngine, user: CurrentUser, settings: Settings) -> QuotaOut:
+    """Report the user's runs today and how many are left.
+
+    Args:
+        engine: Shared engine.
+        user: Logged-in user.
+        settings: Application settings.
+
+    Returns:
+        QuotaOut; admins have no per-user limit.
+    """
+    now = datetime.now(UTC)
+    async with transaction(engine, settings) as conn:
+        used = await count_runs_since(conn, utc_day_start(now), user.id)
+    return build_quota(used, None if user.is_admin else settings.runs_per_user_per_day, now)
+
+
 async def create_run(
-    engine: AsyncEngine, client: httpx.AsyncClient, body: RunCreate, settings: Settings
+    engine: AsyncEngine, client: httpx.AsyncClient, body: RunCreate, user: CurrentUser, settings: Settings
 ) -> tuple[RunOut, bool]:
-    """Create a run for a pinned commit, or return the recent run for the same commit.
+    """Create a run for a pinned commit, or return the user's recent run for the same commit.
 
     GitHub cost: resolving the commit takes two calls. A reusable run is returned right after them, so the heavy
     recursive tree listing is only fetched when a new run is really created. No transaction is open during any
-    GitHub call. An advisory lock on ``repo@sha`` makes concurrent identical requests produce exactly one run.
+    GitHub call. The user's advisory lock (then the global one, always in that order) makes reuse, the daily quotas
+    and the queue cap race-free: concurrent identical requests produce exactly one run, and a quota is never
+    overrun. A reused run does not count against the quota.
 
     Args:
         engine: Shared engine.
         client: Shared GitHub API client.
         body: Repository URL and optional ref.
+        user: User who starts the run; they own it.
         settings: Application settings.
 
     Returns:
         The run and True when it was created, or the reused run and False.
 
     Raises:
-        AppError: From GitHub (invalid URL, repo not found, limits, rate limit), SERVER_BUSY when
+        AppError: From GitHub (invalid URL, repo not found, limits, rate limit), QUOTA_EXCEEDED, SERVER_BUSY when
             ``max_queued_runs`` runs are already waiting, or DB_UNAVAILABLE.
     """
     resolved = await resolve_repo(client, body.repo_url, body.ref, settings)
     full_name = resolved.metadata.full_name
     sha = resolved.commit_sha
     async with transaction(engine, settings) as conn:
-        run = await find_reusable_run(conn, full_name, sha, settings.run_dedupe_window_s)
+        run = await find_reusable_run(conn, user.id, full_name, sha, settings.run_dedupe_window_s)
+        if run is None:
+            await ensure_run_quota(conn, user, settings)
     if run is None:
         inspection = await check_repo_tree(client, resolved, settings)
         async with transaction(engine, settings) as conn:
-            await lock_run_key(conn, run_lock_key(full_name, sha))
-            run = await find_reusable_run(conn, full_name, sha, settings.run_dedupe_window_s)
+            await lock_run_key(conn, run_lock_key(user.id))
+            await lock_run_key(conn, GLOBAL_RUN_LOCK_KEY)
+            run = await find_reusable_run(conn, user.id, full_name, sha, settings.run_dedupe_window_s)
             created = run is None
             if run is None:
+                await ensure_run_quota(conn, user, settings)
                 await ensure_queue_capacity(conn, settings)
-                run = await insert_run(conn, uuid4(), full_name, f"{GITHUB_WEB_URL}/{full_name}", inspection.ref, sha)
+                run = await insert_run(
+                    conn, uuid4(), full_name, f"{GITHUB_WEB_URL}/{full_name}", inspection.ref, sha, user.id
+                )
                 await append_event(conn, run.id, EventType.RUN_CREATED, {"commit_sha": sha, "ref": inspection.ref})
     else:
         created = False
@@ -260,6 +373,7 @@ async def list_runs(
     limit: int | None = None,
     cursor: str | None = None,
     status: RunStatus | None = None,
+    owner_id: UUID | None = None,
 ) -> RunPage:
     """List runs newest first, one keyset page at a time.
 
@@ -269,6 +383,7 @@ async def list_runs(
         limit: Page size; the configured default when None.
         cursor: ``next_cursor`` of the previous page, or None for the first page.
         status: Only runs in this state, when given.
+        owner_id: Only this user's runs; None lists every run (admins only).
 
     Returns:
         RunPage with the items and the cursor of the next page (None on the last page).
@@ -282,7 +397,7 @@ async def list_runs(
         raise AppError(ErrorCode.VALIDATION_ERROR, INVALID_CURSOR_MESSAGE, {"field": "cursor"})
     after = decode_cursor(cursor) if cursor else None
     async with transaction(engine, settings) as conn:
-        records = await list_runs_page(conn, size + 1, after, status)
+        records = await list_runs_page(conn, size + 1, after, status, owner_id)
     page = records[:size]
     next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if len(records) > size else None
     return RunPage(items=[to_run_out(record) for record in page], next_cursor=next_cursor)
@@ -418,6 +533,7 @@ async def stream_run_events(
     settings: Settings,
     is_disconnected: Callable[[], Awaitable[bool]],
     open_streams: set[object],
+    viewer: UUID | None = None,
 ) -> AsyncIterator[str]:
     """Stream a run's events as SSE frames until the run is finished and every event is sent.
 
@@ -431,12 +547,14 @@ async def stream_run_events(
         after_seq: Send only events after this sequence number.
         settings: Application settings (``sse_*``).
         is_disconnected: Tells whether the client went away.
-        open_streams: Registry of open streams in this process, for the ``sse_max_streams`` cap.
+        open_streams: Registry of open streams in this process, for the ``sse_max_streams`` and
+            ``sse_streams_per_user`` caps.
+        viewer: User who opened the stream, counted against ``sse_streams_per_user``.
 
     Yields:
         SSE frames: ``retry`` once, then events, and ``: ping`` comments while idle.
     """
-    marker = object()
+    marker = (viewer, object())
     open_streams.add(marker)
     try:
         yield f"retry: {settings.sse_retry_ms}\n\n"
@@ -468,12 +586,14 @@ async def stream_run_events(
         open_streams.discard(marker)
 
 
-def ensure_stream_capacity(open_streams: set[object], settings: Settings) -> None:
-    """Refuse a new event stream when this process already serves ``sse_max_streams``.
+def ensure_stream_capacity(open_streams: set[object], settings: Settings, viewer: UUID | None = None) -> None:
+    """Refuse a new event stream when this process already serves ``sse_max_streams``, or the user already has
+    ``sse_streams_per_user`` open.
 
     Args:
-        open_streams: Registry of open streams in this process.
+        open_streams: Registry of open streams in this process; entries are ``(viewer, marker)`` pairs.
         settings: Application settings.
+        viewer: User who asks for the stream.
 
     Raises:
         AppError: SERVER_BUSY with ``retry_after_s``.
@@ -483,6 +603,13 @@ def ensure_stream_capacity(open_streams: set[object], settings: Settings) -> Non
             ErrorCode.SERVER_BUSY,
             "Too many open event streams, try again shortly",
             {RETRY_AFTER_DETAIL: settings.server_busy_retry_after_s},
+        )
+    mine = sum(1 for entry in open_streams if isinstance(entry, tuple) and entry[0] == viewer)
+    if viewer is not None and mine >= settings.sse_streams_per_user:
+        raise AppError(
+            ErrorCode.SERVER_BUSY,
+            "You have too many open progress streams; close another tab",
+            {RETRY_AFTER_DETAIL: settings.server_busy_retry_after_s, "scope": "user"},
         )
 
 

@@ -1,11 +1,14 @@
 from collections.abc import AsyncIterator
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
+from app.auth.model import CurrentUser
+from app.auth.routers import get_current_user
 from app.core.config import Settings
 from app.repos.routers import get_github_client
 from tests.core.test_errors import assert_error_shape
@@ -18,6 +21,8 @@ from tests.repos.github_fakes import (
     happy_routes,
     scripted_handler,
 )
+
+VISITOR = CurrentUser(id=uuid4(), github_id=1, login="visitor", csrf_token="t" * 43)
 
 
 @pytest.fixture
@@ -34,6 +39,7 @@ def routes() -> dict[str, list[httpx.Response]]:
 async def api(app: FastAPI, client: AsyncClient, settings: Settings, routes: dict) -> AsyncIterator[AsyncClient]:
     async with fake_github_client(settings, scripted_handler(routes, [])) as github_client:
         app.dependency_overrides[get_github_client] = lambda: github_client
+        app.dependency_overrides[get_current_user] = lambda: VISITOR
         yield client
     app.dependency_overrides.clear()
 
@@ -93,3 +99,10 @@ async def test_fetch_endpoint_is_gone(api: AsyncClient) -> None:
     response = await api.post("/repos/fetch", json={"repo_url": REPO_URL})
 
     assert_error_shape(response, 404, "not_found")
+
+
+async def test_inspect_needs_login(app: FastAPI, client: AsyncClient) -> None:
+    response = await client.post("/repos/inspect", json={"repo_url": "https://github.com/octo/demo"})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"

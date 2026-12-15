@@ -59,6 +59,11 @@ class ErrorCode(StrEnum):
     PUBLISH_CONFLICT = "publish_conflict"
     NOTHING_TO_PUBLISH = "nothing_to_publish"
     PUBLICATION_NOT_FOUND = "publication_not_found"
+    AUTH_NOT_CONFIGURED = "auth_not_configured"
+    LOGIN_FAILED = "login_failed"
+    LOGIN_NOT_ALLOWED = "login_not_allowed"
+    CSRF_FAILED = "csrf_failed"
+    QUOTA_EXCEEDED = "quota_exceeded"
 
 
 STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
@@ -101,6 +106,11 @@ STATUS_BY_CODE: dict[ErrorCode, HTTPStatus] = {
     ErrorCode.PUBLISH_CONFLICT: HTTPStatus.CONFLICT,
     ErrorCode.NOTHING_TO_PUBLISH: HTTPStatus.CONFLICT,
     ErrorCode.PUBLICATION_NOT_FOUND: HTTPStatus.NOT_FOUND,
+    ErrorCode.AUTH_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.LOGIN_FAILED: HTTPStatus.BAD_REQUEST,
+    ErrorCode.LOGIN_NOT_ALLOWED: HTTPStatus.FORBIDDEN,
+    ErrorCode.CSRF_FAILED: HTTPStatus.FORBIDDEN,
+    ErrorCode.QUOTA_EXCEEDED: HTTPStatus.TOO_MANY_REQUESTS,
 }
 
 CODE_BY_HTTP_STATUS: dict[int, ErrorCode] = {

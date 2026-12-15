@@ -10,7 +10,6 @@ from app.publish.controller import (
     build_commit_message,
     build_plan,
     build_pr_body,
-    check_approval_token,
     check_paths,
     completion_status,
     ensure_publish_allowed,
@@ -28,7 +27,6 @@ from app.publish.controller import (
 from app.publish.model import BaseTree, TreeEntry, WritePacer
 from app.runs.model import RunStatus
 from tests.publish.github_fake import (
-    APPROVAL_TOKEN,
     FULL_NAME,
     RUN_ID,
     SOURCE,
@@ -78,41 +76,9 @@ def test_not_allowlisted_is_refused() -> None:
     assert error.code == ErrorCode.REPO_NOT_ALLOWED
 
 
-@pytest.mark.parametrize("provided", [None, "", "wrong-token-0123456789", APPROVAL_TOKEN + "x", APPROVAL_TOKEN[:-1]])
-def test_missing_or_wrong_approval_token_is_unauthorized(provided: str | None) -> None:
-    error = app_error(check_approval_token, provided, publish_settings())
-
-    assert error.code == ErrorCode.UNAUTHORIZED
-    assert APPROVAL_TOKEN not in str(error.details) and APPROVAL_TOKEN not in error.message
-
-
-def test_correct_approval_token_passes() -> None:
-    check_approval_token(APPROVAL_TOKEN, publish_settings())
-
-
-def test_non_ascii_token_is_compared_safely() -> None:
-    error = app_error(check_approval_token, "ü" * 20, publish_settings())
-
-    assert error.code == ErrorCode.UNAUTHORIZED
-
-
-def test_approval_token_check_when_disabled_is_publish_disabled() -> None:
-    error = app_error(check_approval_token, APPROVAL_TOKEN, publish_settings(publish_enabled=False))
-
-    assert error.code == ErrorCode.PUBLISH_DISABLED
-
-
-def test_publishing_needs_an_approval_token() -> None:
-    with pytest.raises(ValidationError, match="publish_approval_token is required"):
-        Settings(_env_file=None, publish_enabled=True)
-
-
-def test_short_approval_token_is_rejected_without_echoing_it() -> None:
-    with pytest.raises(ValidationError) as caught:
-        Settings(_env_file=None, publish_approval_token="short-secret")
-
-    assert "at least 16 characters" in str(caught.value)
-    assert "short-secret" not in str(caught.value)
+def test_publishing_no_longer_needs_a_shared_token() -> None:
+    assert Settings(_env_file=None, publish_enabled=True).publish_enabled
+    assert "publish_approval_token" not in Settings.model_fields
 
 
 def test_validation_errors_never_echo_other_secrets() -> None:
