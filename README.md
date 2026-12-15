@@ -1,126 +1,71 @@
 # BugProof
 
-Evidence-first agentic bug finder for GitHub Python repositories. It only reports a bug once it has written a failing test that reproduces it, and delivers fixes as draft pull requests after human approval.
+**An evidence-first agentic bug finder: it reports a bug only after a generated test fails on the original code, and opens the fix as a draft PR after human approval.**
 
-Status: early development. See `docs/PHASES.md`.
+![A draft pull request opened by BugProof: the report header, the confirmation rule and a summary with one bug confirmed and fixed](docs/images/demo-pr-report.png)
 
-## Run locally (Windows PowerShell)
+[Live example PR](https://github.com/patelyogi2635-gif/bugproof-demo/pull/1) · Demo video (coming soon) · [Eval results](evals/results/results.md)
 
-Needs Docker Desktop for Postgres and the test sandbox.
+LLM code review often reports bugs that do not exist. BugProof makes the model prove each claim first. Anything it cannot prove is listed separately as an unverified suggestion.
 
-```powershell
-uv sync
-Copy-Item .env.example .env   # then fill in the Required section
-docker compose up -d postgres egress-proxy
-docker compose ps
-docker build -t bugproof-sandbox:2 docker/sandbox
-uv run alembic upgrade head
-uv run uvicorn app.main:create_app --factory --reload
-```
+## How it works
 
-Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.
+Give it a public Python repository that uses pytest. Each run goes through nine steps:
 
-### The web UI and GitHub login
-
-Every run belongs to the GitHub user who started it, so the API needs a login. Create a GitHub OAuth App (github.com > Settings > Developer settings > OAuth Apps > New OAuth App) with homepage `http://localhost:5173` and callback URL `http://localhost:5173/api/auth/callback`, then set in `.env`:
-
-```
-BUGPROOF_AUTH_GITHUB_CLIENT_ID=<client ID>
-BUGPROOF_AUTH_GITHUB_CLIENT_SECRET=<client secret>
-BUGPROOF_AUTH_ADMIN_GITHUB_LOGINS=<your GitHub login>
-```
-
-In a new terminal, start the UI (Node 24). Vite serves it on http://localhost:5173 and forwards `/api/*` to the API on port 8000, so the browser sees one origin and the session cookie stays first-party:
-
-```powershell
-cd web
-npm ci
-npm run dev
-```
-
-Log in with GitHub, paste a repository URL, and follow the run live. The session is an HttpOnly `__Host-bugproof_session` cookie. Every POST needs the `X-CSRF-Token` from `GET /auth/me` and an allowed `Origin` (the UI sends both). Each user sees only their own runs (admins see all). Each user may start `BUGPROOF_RUNS_PER_USER_PER_DAY` runs per UTC day (default 3), and everyone together `BUGPROOF_RUNS_GLOBAL_PER_DAY` (default 50), so a public demo cannot use up the free Groq quota. `BUGPROOF_AUTH_ALLOWED_GITHUB_LOGINS` limits who can log in at all.
-
-In a second terminal, start the worker that executes runs (clone the pinned commit, build the repo map, run the repo's own tests in the sandbox, scan, then hunt and verify bugs with the LLM). It checks Docker, the sandbox image and the proxy network first and exits with code 2 if one is missing:
-
-```powershell
-uv run python -m app.worker
-```
-
-Through the API (after logging in, `/docs` sends the cookie, but POSTs also need the CSRF header): create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests), findings with `GET /runs/<id>/findings?source=agent&status=confirmed`, one finding's proof (cited evidence, repro test, failure output, fix) with `GET /runs/<id>/findings/<seq>`, and the report of a finished run with `GET /runs/<id>/report` (`?format=markdown` for the pull request text). Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
-
-## Publishing fixes as a draft pull request
-
-Publishing is off by default. To publish to your own repository, set these in `.env` for both the API and the worker:
-
-```
-BUGPROOF_PUBLISH_ENABLED=true
-BUGPROOF_PUBLISH_ALLOWED_REPOS=["you/your-throwaway-repo"]
-BUGPROOF_PUBLISH_GITHUB_TOKEN=<fine-grained PAT: only that repo; Contents and Pull requests read and write>
-```
-
-A run whose fixes were accepted then ends `awaiting_approval`. Read its report in the UI, then press **Approve and open a draft PR** or **Reject**. Only the run's owner (or an admin) can do this (`POST /runs/<id>/approve` and `/reject` with the session cookie and the CSRF header).
-
-The worker re-checks the allowlist and the token's push access. It then rebuilds the reviewed changes from the pinned commit, adds the repro tests under `tests/bugproof/`, and opens a **draft** PR from `bugproof/<run-id>` to the default branch. The default branch is never written. Approving again returns the same PR. `POST /runs/<id>/reject` ends the run without publishing.
-
-**Live example:** [patelyogi2635-gif/bugproof-demo#1](https://github.com/patelyogi2635-gif/bugproof-demo/pull/1) is a draft PR opened by BugProof on a throwaway repo: the report (evidence, failing test, patch), the fix and the repro test under `tests/bugproof/`.
-
-![The draft PR opened by BugProof, with the report header and summary table](docs/images/demo-pr-report.png)
-
-*The draft PR: the report header, the confirmation rule and the summary (1 bug confirmed and fixed).*
-
-![The failing repro test, its failure on the original code and the fix diff](docs/images/demo-pr-diff.png)
-
-*The proof and the fix: the repro test, its failure on the original code (the last partial chunk `[5]` is dropped), and the one-line patch.*
-
-## How a bug gets confirmed
-
-After the baseline and the static scan, an agent graph runs in the worker:
+1. **Ingest:** check the repo through the GitHub API, pin one commit SHA and fetch only that commit.
+2. **Map:** build a tree-sitter outline, an import graph and a hotspot ranking.
+3. **Baseline:** install dependencies and run the repo's own tests in a Docker sandbox.
+4. **Scan:** run ruff and bandit in a separate container. Their findings are leads, not bugs.
+5. **Hunt and triage:** an LLM agent proposes bugs, each with cited evidence and the wrong value it predicts.
+6. **Verify:** write a pytest test per hypothesis. It must fail twice on the original code and show the predicted value.
+7. **Fix:** patch each confirmed bug, in at most 3 tries. The new test must pass and the full suite must not regress.
+8. **Approve:** the run's owner reads the report, then approves or rejects it.
+9. **Publish:** plain code, not the LLM, pushes a `bugproof/<run-id>` branch and opens a draft PR.
 
 ```mermaid
-flowchart LR
-    hunt -->|budget, deadline or no hypotheses| report
-    hunt --> triage
-    triage -->|stopped| report
-    triage --> verify
-    verify -->|nothing to fix or out of budget| report
-    verify --> fix
-    fix --> report
+flowchart TB
+    user(["Browser: React UI"])
+    github["GitHub"]
+    llm["LLM APIs: Groq, OpenRouter"]
+
+    subgraph trusted["Trusted: BugProof's own code"]
+        api["API (FastAPI)"]
+        db[("Postgres: state and job queue")]
+        worker["Worker: pipeline and agent graph"]
+        api <--> db
+        db <--> worker
+    end
+
+    subgraph sandbox["Untrusted: hardened Docker sandbox"]
+        install["Install dependencies"]
+        tests["Run tests, repros and fixes: no network"]
+        scan["ruff and bandit: no network"]
+        install -->|"network removed"| tests
+    end
+
+    proxy["Egress proxy: PyPI only"]
+    pypi["PyPI"]
+
+    user -->|"log in, submit, approve"| api
+    api -->|"check repo, pin commit"| github
+    github -->|"fetch pinned commit"| worker
+    worker <-->|"prompts without secrets, validated answers"| llm
+    worker -->|"repo copied in, no host mounts"| install
+    worker -->|".py files only"| scan
+    install --> proxy --> pypi
+    worker ==>|"only after approval: branch and draft PR"| github
 ```
 
-The hunter reads the repo map, scanner leads and the test baseline (read-only tools only) and proposes hypotheses. Each one cites evidence (a docstring, type hint, test, comment or README line, or a Python language rule; the cited line must really be one, so implementation code, including the suspected line itself, never counts) and predicts what the buggy code actually returns or raises. The verifier writes a small pytest file and runs it against the original code in the sandbox container that ran the baseline. Before each run the repo is restored and scratch space is wiped, and after it the environment is checked for tampering. A finding is **confirmed** only when the test fails twice and its output shows the predicted actual value. Every other outcome is **rejected** with a reason (`unexpected_failure`, `collection_error`, `passes`, ...), and findings the budget did not reach stay **unverified**.
+More detail: [how a bug gets confirmed and fixed](docs/ARCHITECTURE.md#how-a-bug-gets-confirmed-and-fixed).
 
-The fixer then patches confirmed bugs one at a time with small search/replace edits that the host checks (allowed files, size caps, syntax) and applies. A fix is accepted only when the failing test now passes, earlier fixed bugs' tests still pass, and the repository's full suite has no new failures with every test that passed in the baseline still passing. It gets three attempts, each seeing why the last one failed. A patch that tries to detect the test run is refused; a patch that compares inputs with the test's own values or hardcodes its expected result is accepted but flagged for review. The report (`GET /runs/<id>/report`, or `?format=markdown`) shows each confirmed bug with its evidence, failing test, failure and patch side by side, then rejected hypotheses and unverified suggestions. See `docs/ARCHITECTURE.md` and decisions 114-139.
+## Results
 
-## Evals: does it find seeded bugs?
+The benchmark is 5 small repos with 8 seeded bugs, plus 1 clean control repo. The agent never sees the answers or the hidden holdout tests. Over 3 runs with real LLM calls:
 
-`evals/repos/` holds a small benchmark: 5 tiny Python packages with 8 seeded bugs (off-by-one, wrong comparison, missing None or empty check, wrong default, swapped arguments; 4 written by hand, 4 mutmut-style mutations applied by hand) and 1 clean package with no bug, to count false confirms. Each package's own tests pass with the bug in place. Next to each package, `truth.json` names every bug (file, function, description, reference fix), and `holdout/` holds one hidden test per bug with different inputs. Neither is copied into the run, so the agent never sees them.
-
-`uv run python -m evals.run` runs the real pipeline (worker, sandbox, static scan, real Groq) on each package, one at a time, and scores the stored results:
-
-- **Matching rule:** a confirmed finding matches a seeded bug when it is in the same file and the same function. The function is worked out from the finding's line through the repo map, not taken from the name the model gave.
-- **Recall:** seeded bugs confirmed / seeded bugs.
-- **Precision (test-verified):** matching confirmed findings / confirmed findings. It is shown raw, and with your labels for unmatched findings (`evals/results/labels.json`: `"repo:file:function": "false_confirm" | "real_unseeded_bug"`).
-- **LLM-only precision:** hypotheses that match a seeded bug / all hypotheses the hunter proposed. The gap to test-verified precision is what the verifier filters out.
-- **False confirms:** confirmed findings on the clean package.
-- **Fix rate:** confirmed findings with an accepted fix / confirmed findings.
-- **Holdout:** every accepted fix is replayed on a fresh copy and must pass the hidden test. One that fails was special-cased to the repro's input.
-- **Regressions:** the package's own tests that fail after the fixes.
-- **Cost:** LLM calls and tokens per run from `llm_calls`, plus wall time.
-
-```powershell
-uv run python -m evals.run                   # every repo once; run it again to resume
-uv run python -m evals.run --repeat 3        # 3 fresh runs per repo: mean and min-max
-uv run python -m evals.run --repo money      # one repo (repeatable)
-uv run python -m evals.run --fresh           # rerun repetitions that are already done
-```
-
-It needs Postgres, Docker, the sandbox image, the egress proxy and `BUGPROOF_GROQ_API_KEY`. Stop other workers first: the eval refuses to start while other runs are queued or running. Publishing is always off. Each finished repetition is stored in `evals/results/runs/<repo>-<n>.json`. A repetition stored as `done` is skipped on the next start, so a run stopped by Ctrl+C or by Groq's daily token limit continues where it stopped. Failed and timed-out repetitions run again. The results are written to `evals/results/results.json` (with the model names, BugProof version, git commit and date) and `evals/results/results.md` (the tables below, plus every unmatched confirmed finding with its repro test for manual review). CI runs the same harness with a scripted fake LLM (`tests/evals/test_harness.py`) and checks the benchmark itself in the sandbox (`tests/evals/test_benchmark_docker.py`); the real eval is never part of CI.
-
-### Results (v0.10.0 baseline)
-
-On a seeded-bug benchmark of 5 repos (8 bugs) plus a clean control, over 3 runs: 100% precision, 0 false confirms, 71% mean recall (62-88%), 17/17 confirmed bugs fixed with 0 regressions, all fixes passing hidden holdout tests, about 9K tokens and under a minute per repo.
-
-BugProof 0.10.0 at commit `4bf6c83`, 2026-12-13, Groq `openai/gpt-oss-120b` and `openai/gpt-oss-20b`. Each metric is pooled over all 6 repos per run, then summarized over the 3 runs:
+- **No false confirms:** all 17 confirmed findings were real seeded bugs (100% precision).
+- **71% mean recall** (62-88%).
+- **All 17 fixes held up:** each passed a hidden holdout test, with 0 regressions.
+- **Low cost:** on average about 9K tokens and under a minute per repo, on free LLM tiers.
 
 | Metric | Mean | Min | Max |
 |---|---|---|---|
@@ -131,38 +76,148 @@ BugProof 0.10.0 at commit `4bf6c83`, 2026-12-13, Groq `openai/gpt-oss-120b` and 
 | False confirms on the clean repo | 0.00 | 0.00 | 0.00 |
 | Fix rate (confirmed bugs with an accepted fix) | 1.00 | 1.00 | 1.00 |
 
-Over the 3 runs, the hunter proposed 19 hypotheses and the verifier confirmed 17 of them with a failing test. Per-repo detail (hypotheses, holdout, regressions, LLM calls, tokens, time) is in [evals/results/results.md](evals/results/results.md).
+*BugProof 0.10.0 at commit `4bf6c83`, 2026-12-13, Groq `openai/gpt-oss-120b` and `openai/gpt-oss-20b`. Metrics are pooled over all 6 repos per run, then summarized over the 3 runs.*
 
 **Honest notes:**
 
-- The benchmark has no decoy repos yet: code that looks buggy but behaves as documented. So it does not measure how many false claims the verifier filters out. LLM-only precision was also 100%: every hypothesis the hunter made pointed at a seeded bug.
-- Strictness cost recall. In 2 of the 3 runs, the verifier rejected the real `settings_merge` bug with the verdict reason `unexpected_failure`: the repro test failed, but not with the wrong value the hunter had predicted, so it did not count as proof. In the third run the hunter did not propose it at all, so that bug was never confirmed.
-- The hunter often proposes only one bug per repo. In 4 of the 9 runs on repos with 2 seeded bugs, it proposed one hypothesis and missed the other bug.
-- The benchmark is tiny (8 bugs) and uses one model family, so these numbers show that the pipeline works end to end, not real-world recall.
-- Only bugs whose intended behavior is documented (docstring, comment, type hint, existing test or docs) can be confirmed. This follows from the evidence rule.
-- Matching by file and function can credit a finding that names the right function for the wrong reason.
+- **The verifier's filtering is not measured yet.** The benchmark has no decoys (code that looks buggy but behaves as documented). LLM-only precision was also 100%: all 19 hypotheses pointed at a seeded bug.
+- **Strictness cost recall.** In 2 of the 3 runs the verifier rejected the real `settings_merge` bug, because the repro test failed with a different value than the hunter had predicted. In the other run the hunter did not propose it, so that bug was never confirmed.
+- **The hunter often stops at one bug.** In 4 of the 9 runs on repos with 2 seeded bugs, it proposed one hypothesis and missed the other bug.
+- **The benchmark is tiny** (8 bugs, one model family). It shows that the pipeline works end to end, not real-world recall.
 
-**Reproduce** (Postgres, Docker Desktop and `BUGPROOF_GROQ_API_KEY` in `.env`; stop any other worker first):
+Per-repo numbers are in [results.md](evals/results/results.md). [docs/EVALS.md](docs/EVALS.md) explains the metrics and how to reproduce them.
+
+## Engineering highlights
+
+- **Evidence-first confirmation:** each hypothesis must cite documented intent (docstring, comment, type hint, test or README) or a Python language rule. The suspected line never counts ([decision 116](docs/DECISIONS.md#decision-116), [168](docs/DECISIONS.md#decision-168)).
+- **Hardened sandbox:** tested in CI against [15 fixture repos](tests/sandbox/test_hostile.py), 11 of them hostile, including a fork bomb, a memory bomb, network calls and Docker socket access ([decision 68](docs/DECISIONS.md#decision-68)).
+- **Postgres as the job queue:** `SKIP LOCKED` claims with leases, heartbeats and fencing tokens, so a killed worker's run is recovered and a stale worker cannot write ([decision 50](docs/DECISIONS.md#decision-50), [52](docs/DECISIONS.md#decision-52)).
+- **Native tool calling with a JSON fallback:** models without tool support use validated JSON actions instead ([decision 153](docs/DECISIONS.md#decision-153)).
+- **Publishing through the Git Data API:** the token travels only in an HTTPS header, never through a git command, a git config or the cloned repo. Retries are idempotent ([decision 141](docs/DECISIONS.md#decision-141)).
+- **Multi-user by design:** GitHub OAuth with PKCE, CSRF checks, daily quotas, and a 404 for anyone else's run so IDs cannot be probed ([decision 173](docs/DECISIONS.md#decision-173), [177](docs/DECISIONS.md#decision-177)).
+- **No LangGraph:** the agent graph is plain async functions and one transition table, which avoids 20+ transitive packages and their CVEs ([decision 114](docs/DECISIONS.md#decision-114)).
+
+## Security model
+
+- **Repo code is untrusted.** It runs only in containers with a read-only root, no capabilities, a non-root user, resource limits and no host mounts. The network is removed before any test runs.
+- **Repo text is untrusted.** It reaches the LLM marked as data, and the agent's tools are read-only and limited to the repo.
+- **LLM output is untrusted.** Answers are validated with Pydantic. Generated tests and patched code run only in the sandbox.
+- **Secrets stay out of reach.** The LLM and the sandbox never receive tokens or keys, and a guard checks outgoing prompts for them.
+- **Nothing is published without approval.** Publishing is off by default, limited to allowlisted repos, and only opens draft PRs. It never writes to the default branch.
+
+## Quick start
+
+BugProof runs locally today; a hosted version is planned. The commands are for Windows PowerShell.
+
+**Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/), [uv](https://docs.astral.sh/uv/), Node.js 24, Git, and a free [Groq API key](https://console.groq.com/keys).
+
+**1. Get the code**
+
+```powershell
+git clone https://github.com/patelyogi2635-gif/bugproof.git
+cd bugproof
+uv sync
+Copy-Item .env.example .env
+```
+
+**2. Create a GitHub OAuth app** for the login: GitHub > Settings > Developer settings > OAuth Apps > New OAuth App.
+
+- Homepage URL: `http://localhost:5173`
+- Authorization callback URL: `http://localhost:5173/api/auth/callback`
+
+**3. Fill in the Required section of `.env`**
+
+```
+POSTGRES_PASSWORD=<a local password, letters and digits>
+BUGPROOF_DATABASE_URL=postgresql+asyncpg://bugproof:<the same password>@127.0.0.1:5432/bugproof
+BUGPROOF_GROQ_API_KEY=<your Groq key>
+BUGPROOF_AUTH_GITHUB_CLIENT_ID=<OAuth app client ID>
+BUGPROOF_AUTH_GITHUB_CLIENT_SECRET=<OAuth app client secret>
+BUGPROOF_AUTH_ADMIN_GITHUB_LOGINS=<your GitHub login>
+```
+
+`BUGPROOF_GITHUB_TOKEN` (read-only, raises GitHub's limit of 60 requests per hour) and `BUGPROOF_OPENROUTER_API_KEY` (fallback for small steps) are optional.
+
+**4. Start Postgres and the proxy, build the sandbox image**
 
 ```powershell
 docker compose up -d postgres egress-proxy
 docker build -t bugproof-sandbox:2 docker/sandbox
-uv run alembic upgrade head
-uv run python -m evals.run --repeat 3 --fresh
-Get-Content evals/results/results.md
+docker compose ps
 ```
 
-`--fresh` reruns repetitions that are already stored. Without it, the command resumes and only runs the missing ones. A full `--repeat 3` uses about 160K Groq tokens. If Groq's daily limit stops it, run the same command again the next day, without `--fresh`. LLM output varies, so expect numbers near these, not identical.
-
-## Tests
+When `postgres` shows as `healthy`, create the tables:
 
 ```powershell
-$env:BUGPROOF_TEST_DATABASE_URL = "postgresql+asyncpg://bugproof:<POSTGRES_PASSWORD from .env>@127.0.0.1:5432/bugproof_test"
+uv run alembic upgrade head
+```
+
+**5. Run the API, the worker and the UI**, each in its own terminal from the repo root:
+
+```powershell
+uv run uvicorn app.main:create_app --factory --reload
+```
+
+```powershell
+uv run python -m app.worker
+```
+
+```powershell
+cd web
+npm ci
+npm run dev
+```
+
+Open http://localhost:5173, log in with GitHub, paste a repository URL and follow the run live. To let BugProof open draft PRs on your own repo, see [publishing](docs/DEVELOPMENT.md#publishing-fixes-as-a-draft-pull-request).
+
+**Run the tests**
+
+```powershell
+# Fast suite: no Docker or database needed
+uv run pytest -m "not network and not db and not docker"
+
+# Full suite: needs the services and the image from step 4
+$env:BUGPROOF_TEST_DATABASE_URL = "postgresql+asyncpg://bugproof:<POSTGRES_PASSWORD>@127.0.0.1:5432/bugproof_test"
 uv run pytest -m "not network"
 ```
 
-Tests never read `.env`; they only need `BUGPROOF_TEST_DATABASE_URL`. Docker tests need the sandbox image and the egress proxy (see above). Without Docker, skip database and sandbox tests: `uv run pytest -m "not network and not db and not docker"`.
+Web checks, real-LLM tests and dev tools are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-Run a repository's tests in the sandbox by hand: `uv run python -m app.sandbox <repo folder>` (`--json` for the full report, `--sweep` to remove leftover sandbox containers).
+## Limits
 
-Send a test prompt through the LLM layer (needs `BUGPROOF_GROQ_API_KEY` and/or `BUGPROOF_OPENROUTER_API_KEY` in `.env`): `uv run python -m app.llm "What is 2 + 2?"` (`--provider groq|openrouter` to use one provider, `--schema` for validated structured output, `--untrusted <file>` to attach a file as untrusted content, `--json` for machine-readable output, `--probe-openrouter` to find free OpenRouter models that answer with `data_collection: deny`). The LLM smoke tests (`-m network`) run only when `BUGPROOF_TEST_GROQ_API_KEY` / `BUGPROOF_TEST_OPENROUTER_API_KEY` are set. With the Groq key, Postgres and Docker, `uv run pytest tests/agent/test_agent_network.py -m network` runs the whole agent with real Groq on the seeded fixture `tests/agent/fixtures/seeded/`, expects its off-by-one bug to be confirmed and fixed, and prints the Markdown report (add `-s` to see it). `uv run pytest tests/publish/test_publish_network.py -m network` opens a draft PR on a throwaway repository, then closes it and deletes the branch. It runs only when `BUGPROOF_TEST_PUBLISH_TOKEN` and `BUGPROOF_TEST_PUBLISH_REPO` (`owner/name`) are set.
+- BugProof targets libraries and utility code with pytest tests. Apps whose tests need services, network or secrets can't run in the sandbox (by design), so it reports scanner leads only. If the suite still runs but some tests fail, the bug hunt goes ahead.
+- Only bugs whose intended behavior is documented (docstring, comment, type hint, existing test or docs), or that break a Python language rule, can be confirmed.
+- Evals match findings by file and function, so a finding can get credit for naming the right function for the wrong reason.
+- A repo's own `conftest.py` runs with the tests, so a hostile repo could fake its own results. It cannot leave the sandbox, and a human reviews every fix.
+- Supported today: public repos, Python 3.12 and 3.13, up to 50 MB and 3,000 files by default.
+
+## Project layout
+
+```
+app/
+  core/       settings, errors, logging, database, process control
+  auth/       GitHub OAuth, sessions, CSRF, ownership
+  repos/      GitHub inspection, pinned clone, safe paths
+  repomap/    tree-sitter outline, import graph, hotspots
+  runs/       run state machine, events (SSE), findings API
+  worker/     Postgres queue, leases, pipeline
+  sandbox/    hardened Docker runner
+  scanners/   ruff and bandit
+  llm/        provider chain, rate limits, token budget
+  agent/      hunt, triage, verify, fix
+  report/     JSON and Markdown reports
+  publish/    approval, Git Data API, draft PRs
+web/          React UI
+evals/        seeded-bug benchmark, runner, results
+docker/       sandbox image, egress proxy config
+migrations/   Alembic
+tests/        unit, database, Docker and hostile-repo tests
+```
+
+- [Architecture](docs/ARCHITECTURE.md): pipeline, agent graph, components, security design
+- [Decision log](docs/DECISIONS.md): what was decided, why, and the alternatives
+- [Phases](docs/PHASES.md): build history, test gates and known gaps
+
+## Tech stack
+
+Python, FastAPI, PostgreSQL (SQLAlchemy Core, asyncpg, Alembic), Docker, httpx, Pydantic, tree-sitter, pytest, ruff, bandit, Groq and OpenRouter (free tiers), React, TypeScript, Vite, GitHub Actions.
