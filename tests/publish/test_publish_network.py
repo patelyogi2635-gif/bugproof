@@ -54,7 +54,6 @@ async def test_draft_pr_on_a_throwaway_repository() -> None:
         publish_enabled=True,
         publish_allowed_repos=(full_name,),
         publish_github_token=token,
-        publish_approval_token="network-test-approval-token",
         publish_write_interval_s=1.0,
     )
     client = build_publish_client(settings)

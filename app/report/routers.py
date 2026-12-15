@@ -1,9 +1,9 @@
 import asyncio
 from typing import Annotated
-from uuid import UUID
 
 from fastapi import APIRouter, Query, Response, status
 
+from app.auth.routers import OwnedRunId
 from app.core.config import SettingsDep
 from app.core.db import EngineDep
 from app.report.controller import get_run_report, render_report_markdown
@@ -24,7 +24,7 @@ MARKDOWN_MEDIA_TYPE = "text/markdown; charset=utf-8"
     },
 )
 async def get_run_report_endpoint(
-    run_id: UUID,
+    run_id: OwnedRunId,
     engine: EngineDep,
     settings: SettingsDep,
     report_format: Annotated[ReportFormat, Query(alias="format", description="`json` or `markdown`.")] = (

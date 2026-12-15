@@ -16,6 +16,7 @@ from app.runs.repository import complete_run, fail_run, insert_run
 from app.sandbox.model import BaselineStatus, SandboxReport
 from app.worker.controller import agent_store, checkpoint_baseline, claim_one
 from tests.agent.test_agent_db import chunk_fix, chunk_verdict, ranked_records, scanned_claim, verify_summary
+from tests.auth.helpers import act_as_admin
 from tests.repos.github_fakes import build_settings
 
 DIFF = "--- a/seeded/chunks.py\n+++ b/seeded/chunks.py\n@@ -1 +1 @@\n-a\n+b\n"
@@ -27,7 +28,8 @@ def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
 
 
 @pytest.fixture
-async def api(app: FastAPI, db_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+async def api(app: FastAPI, db_engine: AsyncEngine, settings: Settings) -> AsyncIterator[AsyncClient]:
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 

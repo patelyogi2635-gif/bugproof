@@ -231,7 +231,6 @@ def publish_settings(**overrides: Any) -> Settings:
         "publish_enabled": True,
         "publish_allowed_repos": (FULL_NAME,),
         "publish_github_token": PUBLISH_TOKEN,
-        "publish_approval_token": APPROVAL_TOKEN,
         "http_backoff_base_s": 0.0,
         "github_api_url": "https://api.github.com",
         **overrides,

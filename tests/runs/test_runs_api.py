@@ -19,6 +19,7 @@ from app.repos.routers import get_github_client
 from app.runs.controller import transition_run
 from app.runs.model import RunStatus
 from app.runs.repository import insert_run, list_events, runs
+from tests.auth.helpers import act_as_admin
 from tests.conftest import TEST_DATABASE_URL_ENV
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import (
@@ -68,6 +69,7 @@ def github_calls() -> list[httpx.Request]:
 async def api(
     app: FastAPI, settings: Settings, db_engine: AsyncEngine, routes: dict, github_calls: list[httpx.Request]
 ) -> AsyncIterator[AsyncClient]:
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), fake_github_client(settings, scripted_handler(routes, github_calls)) as github_client:
         app.dependency_overrides[get_github_client] = lambda: github_client
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

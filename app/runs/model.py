@@ -94,6 +94,7 @@ class RunRecord(BaseModel):
     map_config_hash: str | None = None
     scan_summary: dict[str, Any] | None = None
     agent_summary: dict[str, Any] | None = None
+    owner_id: UUID | None = None
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None = None

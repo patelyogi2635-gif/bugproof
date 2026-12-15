@@ -16,7 +16,6 @@ from app.agent.model import AgentPhase, AgentSummary
 from app.core.config import Settings
 from app.core.db import transaction
 from app.main import create_app, lifespan
-from app.publish.controller import APPROVAL_HEADER
 from app.publish.model import PublicationRecord, PublicationStatus
 from app.publish.repository import (
     claim_next_publication,
@@ -38,8 +37,8 @@ from app.worker.controller import (
 )
 from app.worker.model import JobOutcome, OutcomeKind, PipelineResult
 from tests.agent.test_agent_db import chunk_fix, chunk_verdict, ranked_records, verify_summary
+from tests.auth.helpers import act_as_admin
 from tests.publish.github_fake import (
-    APPROVAL_TOKEN,
     BASE_SHA,
     FULL_NAME,
     PUBLISH_TOKEN,
@@ -50,7 +49,6 @@ from tests.publish.github_fake import (
     make_fix,
 )
 
-HEADERS = {APPROVAL_HEADER: APPROVAL_TOKEN}
 OTHER_REPO = "octo/elsewhere"
 
 
@@ -62,7 +60,6 @@ def db_settings(tmp_path: Path, database_url: str, **overrides: Any) -> Settings
         "publish_enabled": True,
         "publish_allowed_repos": (FULL_NAME,),
         "publish_github_token": PUBLISH_TOKEN,
-        "publish_approval_token": APPROVAL_TOKEN,
         "publish_write_interval_s": 0.0,
         "worker_retry_base_s": 0.0,
         **overrides,
@@ -76,7 +73,8 @@ def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
 
 
 @pytest.fixture
-async def api(app: FastAPI, db_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+async def api(app: FastAPI, db_engine: AsyncEngine, settings: Settings) -> AsyncIterator[AsyncClient]:
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
@@ -160,26 +158,26 @@ async def test_run_with_publishing_disabled_is_done(
     assert run.status == RunStatus.DONE
 
 
-@pytest.mark.parametrize("headers", [{}, {APPROVAL_HEADER: "wrong-token-0123456789"}, {APPROVAL_HEADER: ""}])
-async def test_approve_without_the_right_token_is_401(
-    api: AsyncClient, db_engine: AsyncEngine, settings: Settings, headers: dict[str, str]
+@pytest.mark.parametrize("action", ["approve", "reject"])
+async def test_approve_and_reject_need_login(
+    app: FastAPI, api: AsyncClient, db_engine: AsyncEngine, settings: Settings, action: str
 ) -> None:
     run = await analyzed_run(db_engine, settings)
+    app.dependency_overrides.clear()
 
-    response = await api.post(f"/runs/{run.id}/approve", headers=headers)
+    response = await api.post(f"/runs/{run.id}/{action}")
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
-    assert APPROVAL_TOKEN not in response.text
     assert (await load_run(db_engine, settings, run.id)).status == RunStatus.AWAITING_APPROVAL
 
 
-async def test_approve_with_the_token_queues_the_publication(
+async def test_approve_by_the_owner_queues_the_publication(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
 
-    response = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    response = await api.post(f"/runs/{run.id}/approve")
 
     assert response.status_code == 202
     body = response.json()
@@ -193,19 +191,21 @@ async def test_approve_with_the_token_queues_the_publication(
     assert (await api.get(f"/runs/{run.id}/publication")).json()["status"] == "queued"
 
 
-async def test_approve_unknown_run_needs_the_token_first(api: AsyncClient, db_engine: AsyncEngine) -> None:
-    missing = await api.post(f"/runs/{uuid4()}/approve")
-    unknown = await api.post(f"/runs/{uuid4()}/approve", headers=HEADERS)
+async def test_approve_unknown_run_is_404(api: AsyncClient, db_engine: AsyncEngine) -> None:
+    unknown = await api.post(f"/runs/{uuid4()}/approve")
 
-    assert (missing.status_code, unknown.status_code) == (401, 404)
+    assert unknown.status_code == 404 and unknown.json()["error"]["code"] == "run_not_found"
 
 
 async def test_approve_when_publishing_is_disabled_is_403(
     db_engine: AsyncEngine, tmp_path: Path, migrated_database_url: str
 ) -> None:
-    app = create_app(Settings(_env_file=None, workspace_root=tmp_path / "w", database_url=migrated_database_url))
+    settings = Settings(_env_file=None, workspace_root=tmp_path / "w", database_url=migrated_database_url)
+    run = await analyzed_run(db_engine, settings)
+    app = create_app(settings)
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/runs/{uuid4()}/approve", headers=HEADERS)
+        response = await client.post(f"/runs/{run.id}/approve")
 
     assert response.status_code == 403 and response.json()["error"]["code"] == "publish_disabled"
 
@@ -215,7 +215,7 @@ async def test_approve_a_repo_off_the_allowlist_is_403(
 ) -> None:
     run = await analyzed_run(db_engine, settings, repo=OTHER_REPO)
 
-    response = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    response = await api.post(f"/runs/{run.id}/approve")
 
     assert response.status_code == 403 and response.json()["error"]["code"] == "repo_not_allowed"
 
@@ -223,7 +223,7 @@ async def test_approve_a_repo_off_the_allowlist_is_403(
 async def test_approve_a_done_run_is_409(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run = await analyzed_run(db_engine, settings, with_fix=False)
 
-    response = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    response = await api.post(f"/runs/{run.id}/approve")
 
     assert response.status_code == 409 and response.json()["error"]["code"] == "invalid_run_transition"
 
@@ -233,8 +233,8 @@ async def test_approving_again_returns_the_same_publication(
 ) -> None:
     run = await analyzed_run(db_engine, settings)
 
-    first = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
-    second = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    first = await api.post(f"/runs/{run.id}/approve")
+    second = await api.post(f"/runs/{run.id}/approve")
 
     assert (first.status_code, second.status_code) == (202, 200)
     assert first.json()["created_at"] == second.json()["created_at"]
@@ -245,7 +245,7 @@ async def test_ten_concurrent_approvals_queue_one_publication(
 ) -> None:
     run = await analyzed_run(db_engine, settings)
 
-    responses = await asyncio.gather(*(api.post(f"/runs/{run.id}/approve", headers=HEADERS) for _ in range(10)))
+    responses = await asyncio.gather(*(api.post(f"/runs/{run.id}/approve") for _ in range(10)))
 
     assert sorted(response.status_code for response in responses) == [200] * 9 + [202]
     async with transaction(db_engine, settings) as conn:
@@ -255,16 +255,12 @@ async def test_ten_concurrent_approvals_queue_one_publication(
     assert changes.count({"status": "publishing", "approved": True}) == 1
 
 
-async def test_reject_needs_the_token_and_ends_the_run(
-    api: AsyncClient, db_engine: AsyncEngine, settings: Settings
-) -> None:
+async def test_reject_ends_the_run(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run = await analyzed_run(db_engine, settings)
 
-    unauthorized = await api.post(f"/runs/{run.id}/reject")
-    rejected = await api.post(f"/runs/{run.id}/reject", headers=HEADERS, json={"reason": "  not now\n@team  "})
-    approve_after = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    rejected = await api.post(f"/runs/{run.id}/reject", json={"reason": "  not now\n@team  "})
+    approve_after = await api.post(f"/runs/{run.id}/approve")
 
-    assert unauthorized.status_code == 401
     assert rejected.status_code == 200 and rejected.json()["status"] == "rejected"
     assert approve_after.status_code == 409
     assert (EventType.STATUS_CHANGED, {"status": "rejected", "reason": "not now @team"}) in await events_of(
@@ -277,7 +273,7 @@ async def test_reject_needs_the_token_and_ends_the_run(
 async def test_reject_without_a_body(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run = await analyzed_run(db_engine, settings)
 
-    response = await api.post(f"/runs/{run.id}/reject", headers=HEADERS)
+    response = await api.post(f"/runs/{run.id}/reject")
 
     assert response.status_code == 200
 
@@ -304,7 +300,7 @@ async def test_approved_run_is_published_by_the_worker(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     github = FakeGitHub()
 
     outcome = await run_publish_job(db_engine, settings, github)
@@ -319,14 +315,14 @@ async def test_approved_run_is_published_by_the_worker(
     assert kinds[-3:] == [EventType.PUBLISH_STARTED, EventType.PUBLISHED, EventType.STATUS_CHANGED]
     pull = github.pulls[0]
     assert (pull["draft"], pull["base"]) == (True, "main")
-    assert (await api.post(f"/runs/{run.id}/approve", headers=HEADERS)).json()["pr_number"] == 1
+    assert (await api.post(f"/runs/{run.id}/approve")).json()["pr_number"] == 1
 
 
 async def test_permanent_failure_marks_the_run_and_approving_again_retries(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     first = await load_publication(db_engine, settings, run.id)
 
     outcome = await run_publish_job(db_engine, settings, FakeGitHub(push=False))
@@ -336,7 +332,7 @@ async def test_permanent_failure_marks_the_run_and_approving_again_retries(
     assert (failed.status, failed.error_code) == (RunStatus.PUBLISH_FAILED, "publish_no_access")
     assert (await load_publication(db_engine, settings, run.id)).status == PublicationStatus.FAILED
 
-    again = await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    again = await api.post(f"/runs/{run.id}/approve")
 
     assert again.status_code == 202
     body = again.json()
@@ -354,7 +350,7 @@ async def test_transient_failure_requeues_the_publication(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     github = FakeGitHub(overrides={f"POST {REPO_PATH}/git/trees": [json_reply(502, {})] * 4})
 
     outcome = await run_publish_job(db_engine, settings, github)
@@ -367,7 +363,7 @@ async def test_transient_failure_requeues_the_publication(
 
 async def test_publication_writes_are_fenced(api: AsyncClient, db_engine: AsyncEngine, settings: Settings) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
 
     async def claim() -> PublicationRecord | None:
         async with transaction(db_engine, settings) as conn:
@@ -394,7 +390,7 @@ async def test_sweeper_requeues_an_abandoned_publication(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     await claim_publication(db_engine, settings, "w")
     await expire_publication(db_engine, run.id, attempts=1)
 
@@ -409,7 +405,7 @@ async def test_sweeper_fails_a_publication_out_of_attempts(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     await claim_publication(db_engine, settings, "w")
     await expire_publication(db_engine, run.id, attempts=settings.worker_max_attempts)
 
@@ -431,7 +427,7 @@ async def test_the_worker_loop_claims_publications(
     api: AsyncClient, db_engine: AsyncEngine, settings: Settings
 ) -> None:
     run = await analyzed_run(db_engine, settings)
-    await api.post(f"/runs/{run.id}/approve", headers=HEADERS)
+    await api.post(f"/runs/{run.id}/approve")
     github = FakeGitHub()
 
     async def never(*args: Any) -> None:

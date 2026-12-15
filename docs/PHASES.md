@@ -64,6 +64,18 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
   - Next: the user runs `uv lock`, the real eval (`uv run python -m evals.run --repeat 3`), pastes the headline into the README, labels unmatched findings if any, and pushes; CI green; merge; tag v0.10.0.
 - Phase 9 CI fix on 2026-12-13 (decision 170): the Linux job failed `test_each_kind_must_match_its_line[evidence9-False]` because a backslash evidence path meant different files per OS. All LLM-given paths now go through `normalize_repo_path` (evidence, read_file, hypothesis file, fix edits, eval matching), with cross-OS tests in `tests/repos/test_repo_paths.py`, `tests/agent/test_checks.py`, `test_tools.py` and `test_fixes.py`. Checked on Linux in a throwaway `python:3.13-slim` container.
 - Phase 9 merged as PR #11 (v0.10.0). Real eval run on 2026-12-13 (`--repeat 3`, Groq gpt-oss-120b and gpt-oss-20b), results in `evals/results/`: recall 0.71 mean (0.62-0.88), precision 1.00, 0 false confirms, 17/17 confirmed bugs fixed with holdout passed and 0 regressions, about 9K tokens and under a minute per repo. README Results section with honest notes.
+- Phase 10 planned and approved on 2026-12-13: 10a = auth + UI locally, checkpoint; 10b = deployment + demo, v1.0.0. User additions: branches `phase-10a-ui-auth` / `phase-10b-deploy`; no caches on C: (npm cache `D:\npm-cache`); in 10b set `sse_max_stream_s` below Netlify's proxy limit and test resume without gaps; `__Host-` cookie always Secure (plain name only with `auth_cookie_secure=false`).
+- Phase 10a built on 2026-12-13 (branch `phase-10a-ui-auth`):
+  - `app/auth/` (model, controller, repository, routers): GitHub OAuth (code + state + PKCE, no scope, token revoked after `GET /user`), server-side sessions, `GET /auth/login`, `/auth/callback`, `/auth/me`, `POST /auth/logout`, `CurrentUserDep` with the CSRF check, `OwnedRunId`.
+  - Migration 0009: `users`, `sessions`, `login_states`, `runs.owner_id`.
+  - Every run route needs login and ownership (404 otherwise, admins see all); reuse per owner; per-user and global daily quotas under advisory locks (`GET /runs/quota`); per-user SSE cap; `/repos/inspect` needs login.
+  - Approval token removed; approve/reject by owner or admin with CSRF.
+  - Security headers middleware; CORS only when `cors_allowed_origins` is set.
+  - `web/`: React 19 + Vite 8 + TypeScript 5.9, pages submit / my runs / run detail (live SSE timeline, report, approve/reject, draft PR link) / finding detail, `SafeMarkdown`, lint rule against `dangerouslySetInnerHTML`, `netlify.toml` with CSP. Types generated from the committed OpenAPI snapshot (`scripts/export_openapi.py`).
+  - CI: new `web` job (generated types up to date, typecheck, lint, Vitest, build).
+  - Decisions 171-184.
+  - Local gate: ruff check and format clean; `pytest -m "not network and not docker"` with Postgres 1721 passed (before the snapshot test), fast suite and junk settings green; web typecheck, lint, 26 Vitest tests and build green. Docker tests not run (Docker Desktop did not answer); they need a run before the push.
+  - Next (checkpoint): user runs `uv run alembic upgrade head`, the Docker tests, the manual check (login with the real OAuth app, submit itsdangerous, live timeline, report, approve on the throwaway repo, draft PR; a second GitHub account sees none of it), pushes; CI green; go-ahead for 10b.
 - Known gaps after Phase 9:
   - The benchmark is tiny (8 bugs) and uses one model family, so the numbers show that the verifier works, not real-world recall.
   - Only documented bugs can be confirmed (evidence rule).
@@ -72,7 +84,7 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
   - Groq's daily token limit can stop a `--repeat 3` run part-way (resume the next day).
   - Evidence kinds for non-Python files are not checked.
 - Known gaps after Phase 8:
-  - Approval uses one shared token, not per-user auth (Phase 10). The API and the worker read the same `.env`, so the API process also holds the publish token in memory, though it never uses it; split env per process at deploy.
+  - (Closed in 10a: approval now needs the logged-in owner.) The API and the worker read the same `.env`, so the API process also holds the publish token in memory, though it never uses it; split env per process at deploy.
   - Fine-grained PAT, not a GitHub App.
   - Repro tests were proven at the repo root in the sandbox but are published under `tests/bugproof/`. A flat-layout repo whose package is not installed may import differently there, and a `tests/conftest.py` now applies to them.
   - The PR targets the current default branch; if it moved past the pinned commit, GitHub may show conflicts (no rebase).
@@ -101,7 +113,7 @@ Rule: finish one phase, pass its test gate in CI, get the user's go-ahead, then 
 | 7 | Agent graph | `app/agent/`: plain async graph (named nodes + `TRANSITIONS` table) hunt -> triage (small model) -> verify (bounded fan-out, repro tests in the kept baseline container with full reset and tamper check) -> fix (7b, max 3 tries) -> report; read-only JSON-action tools scoped to the repo; evidence + predicted-actual confirmation; fenced Postgres checkpoints with resume; approval before publish is a run status (Phase 8) | Scripted fake-LLM tests are fully reproducible; a wrong-expectation repro is rejected; a hostile repro leaves nothing for the next exec; then a real end-to-end run confirms (7a) and fixes (7b) a seeded bug | done (PR #9) |
 | 8 | Publish | `app/publish/`: approval statuses + approve/reject (approval token), `publications` queue (migration 0008), Git Data API writes (blobs, tree, deterministic commit, `bugproof/<run-id>` ref, draft PR with the escaped report), paced writes, fine-grained PAT (GitHub App later) | MockTransport GitHub tests (normal, no access, branch exists, rate limits, idempotent retry, not allowlisted, disabled); DB tests for approve/reject, concurrency, queue and sweeper; real draft PR on the user's own throwaway repo; never touches main | done (PR #10) |
 | 9 | Evals + observability | `evals/`: seeded-bug benchmark (5 small repos with 8 bugs, hand-written + hand-applied mutations, 1 clean repo), hidden holdout tests, resumable real-LLM runner with `--repeat`, metrics (recall, precision raw and labeled, LLM-only precision, false confirms, fix rate, holdout, regressions, calls, tokens, time); `llm_calls` instead of Langfuse; fake-LLM harness test in CI; evidence kind check | Metrics table in README, including LLM-only vs test-verified precision | done (PR #11, v0.10.0; real eval run 2026-12-13, results in `evals/results/`) |
-| 10 | UI + deploy | React + Vite UI on Netlify, auth, live progress, API deploy, worker on a VM with Docker, demo video | A stranger can use the live link | todo |
+| 10 | UI + deploy | 10a: GitHub OAuth + sessions + ownership + quotas, React + Vite UI with live progress (local). 10b: compose stack, VM deploy behind HTTPS, Netlify proxy, read-only demo, demo video | A stranger can use the live link | 10a built, checkpoint pending |
 
 ## Testing approach
 - Unit: pure functions, no network, milliseconds.

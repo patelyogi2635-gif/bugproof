@@ -20,13 +20,33 @@ uv run uvicorn app.main:create_app --factory --reload
 
 Wait until `docker compose ps` shows the container as `healthy`. Then open http://localhost:8000/docs and check http://localhost:8000/health/ready.
 
+### The web UI and GitHub login
+
+Every run belongs to the GitHub user who started it, so the API needs a login. Create a GitHub OAuth App (github.com > Settings > Developer settings > OAuth Apps > New OAuth App) with homepage `http://localhost:5173` and callback URL `http://localhost:5173/api/auth/callback`, then set in `.env`:
+
+```
+BUGPROOF_AUTH_GITHUB_CLIENT_ID=<client ID>
+BUGPROOF_AUTH_GITHUB_CLIENT_SECRET=<client secret>
+BUGPROOF_AUTH_ADMIN_GITHUB_LOGINS=<your GitHub login>
+```
+
+In a new terminal, start the UI (Node 24). Vite serves it on http://localhost:5173 and forwards `/api/*` to the API on port 8000, so the browser sees one origin and the session cookie stays first-party:
+
+```powershell
+cd web
+npm ci
+npm run dev
+```
+
+Log in with GitHub, paste a repository URL, and follow the run live. The session is an HttpOnly `__Host-bugproof_session` cookie. Every POST needs the `X-CSRF-Token` from `GET /auth/me` and an allowed `Origin` (the UI sends both). Each user sees only their own runs (admins see all). Each user may start `BUGPROOF_RUNS_PER_USER_PER_DAY` runs per UTC day (default 3), and everyone together `BUGPROOF_RUNS_GLOBAL_PER_DAY` (default 50), so a public demo cannot use up the free Groq quota. `BUGPROOF_AUTH_ALLOWED_GITHUB_LOGINS` limits who can log in at all.
+
 In a second terminal, start the worker that executes runs (clone the pinned commit, build the repo map, run the repo's own tests in the sandbox, scan, then hunt and verify bugs with the LLM). It checks Docker, the sandbox image and the proxy network first and exits with code 2 if one is missing:
 
 ```powershell
 uv run python -m app.worker
 ```
 
-Create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests), findings with `GET /runs/<id>/findings?source=agent&status=confirmed`, one finding's proof (cited evidence, repro test, failure output, fix) with `GET /runs/<id>/findings/<seq>`, and the report of a finished run with `GET /runs/<id>/report` (`?format=markdown` for the pull request text). Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
+Through the API (after logging in, `/docs` sends the cookie, but POSTs also need the CSRF header): create a run with `POST /runs`, watch it live with `curl.exe -N http://localhost:8000/runs/<id>/events`, read the map with `GET /runs/<id>/map`, the test baseline with `GET /runs/<id>/baseline` (add `?outcome=failed` for only the failing tests), findings with `GET /runs/<id>/findings?source=agent&status=confirmed`, one finding's proof (cited evidence, repro test, failure output, fix) with `GET /runs/<id>/findings/<seq>`, and the report of a finished run with `GET /runs/<id>/report` (`?format=markdown` for the pull request text). Ctrl+C stops the worker gracefully; a second Ctrl+C stops it at once (another worker recovers its runs when their leases expire).
 
 ## Publishing fixes as a draft pull request
 
@@ -36,16 +56,9 @@ Publishing is off by default. To publish to your own repository, set these in `.
 BUGPROOF_PUBLISH_ENABLED=true
 BUGPROOF_PUBLISH_ALLOWED_REPOS=["you/your-throwaway-repo"]
 BUGPROOF_PUBLISH_GITHUB_TOKEN=<fine-grained PAT: only that repo; Contents and Pull requests read and write>
-BUGPROOF_PUBLISH_APPROVAL_TOKEN=<any random string, at least 16 characters>
 ```
 
-A run whose fixes were accepted then ends `awaiting_approval`. Read its report, then approve or reject it:
-
-```powershell
-$h = @{ "X-BugProof-Approval-Token" = "<approval token>" }
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/runs/<id>/approve -Headers $h
-Invoke-RestMethod http://localhost:8000/runs/<id>/publication
-```
+A run whose fixes were accepted then ends `awaiting_approval`. Read its report in the UI, then press **Approve and open a draft PR** or **Reject**. Only the run's owner (or an admin) can do this (`POST /runs/<id>/approve` and `/reject` with the session cookie and the CSRF header).
 
 The worker re-checks the allowlist and the token's push access. It then rebuilds the reviewed changes from the pinned commit, adds the repro tests under `tests/bugproof/`, and opens a **draft** PR from `bugproof/<run-id>` to the default branch. The default branch is never written. Approving again returns the same PR. `POST /runs/<id>/reject` ends the run without publishing.
 

@@ -14,6 +14,7 @@ from app.runs.model import RunRecord
 from app.runs.repository import insert_run
 from app.sandbox.model import BaselineStatus, SandboxReport, TestCaseResult, TestOutcome
 from app.sandbox.repository import upsert_baseline
+from tests.auth.helpers import act_as_admin
 from tests.core.test_errors import assert_error_shape
 from tests.repos.github_fakes import build_settings
 
@@ -26,7 +27,8 @@ def settings(tmp_path: Path, migrated_database_url: str) -> Settings:
 
 
 @pytest.fixture
-async def api(app: FastAPI, db_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+async def api(app: FastAPI, db_engine: AsyncEngine, settings: Settings) -> AsyncIterator[AsyncClient]:
+    await act_as_admin(app, db_engine, settings)
     async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 

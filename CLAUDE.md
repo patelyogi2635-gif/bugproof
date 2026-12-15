@@ -62,6 +62,8 @@ Owner: Yogi Patel (GitHub `patelyogi2635-gif`). Dev machine: Windows, VS Code, P
 - Evals (manual only, real Groq; needs what the worker needs, and no other worker running): `uv run python -m evals.run [--repo NAME] [--repeat N] [--fresh]`; results in `evals/results/`
 - Junk-settings check (as in CI): `uv run python -m scripts.run_with_junk_settings -m "not network and not db and not docker"`
 - Lint and format: `uv run ruff check .` then `uv run ruff format .`
+- UI (needs the API on port 8000): `cd web; npm ci; npm run dev` (http://localhost:5173, `/api` is proxied); checks: `npm run typecheck; npm run lint; npm test; npm run build`
+- After an API change: `uv run python -m scripts.export_openapi`, then `npm run gen:api` in `web/` (both outputs are committed; tests fail on drift)
 
 ## Git workflow
 One branch per phase (`phase-N-short-name`), PR into `main`, CI must be green, merge, tag `v0.(N+1).0` (Phase 0 = `v0.1.0`, Phase 1 = `v0.2.0`, and so on). The user runs every git command.

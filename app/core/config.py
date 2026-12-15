@@ -1,10 +1,12 @@
+import json
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 ASYNCPG_URL_PREFIX = "postgresql+asyncpg://"
 HEARTBEATS_PER_LEASE = 3
@@ -21,7 +23,25 @@ BANDIT_RULE_PATTERN = re.compile(r"B[0-9]{3}")
 LLM_BASE_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$"
 LLM_MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
 REPO_FULL_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
-MIN_APPROVAL_TOKEN_CHARS = 16
+GITHUB_LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+ORIGIN_PATTERN = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
+HTTPS_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$"
+HTTP_URL_PATTERN = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$"
+OAUTH_CLIENT_ID_PATTERN = r"^[A-Za-z0-9._-]{1,100}$"
+TextList = Annotated[tuple[str, ...], NoDecode]
+
+
+def url_origin(url: str) -> str:
+    """Return the origin of a URL: scheme, host and port, without a path.
+
+    Args:
+        url: Absolute URL.
+
+    Returns:
+        For example ``http://localhost:5173``.
+    """
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def agent_hard_limit_s(settings: "Settings") -> float:
@@ -178,12 +198,32 @@ class Settings(BaseSettings):
     workspace_ttl_s: int = Field(default=3600, ge=0)
     workspace_cleanup_interval_s: float = Field(default=300.0, gt=0)
     max_queued_runs: int = Field(default=100, ge=1)
+    runs_per_user_per_day: int | None = Field(default=3, ge=1)
+    runs_global_per_day: int | None = Field(default=50, ge=1)
     sse_poll_interval_s: float = Field(default=1.0, gt=0)
     sse_keepalive_s: float = Field(default=15.0, gt=0)
     sse_max_stream_s: float = Field(default=600.0, gt=0)
     sse_batch_size: int = Field(default=100, ge=1, le=1000)
     sse_max_streams: int = Field(default=100, ge=1)
     sse_retry_ms: int = Field(default=2000, ge=100)
+    sse_streams_per_user: int = Field(default=3, ge=1)
+    auth_github_client_id: str | None = Field(default=None, pattern=OAUTH_CLIENT_ID_PATTERN)
+    auth_github_client_secret: SecretStr | None = None
+    auth_github_authorize_url: str = Field(
+        default="https://github.com/login/oauth/authorize", pattern=HTTPS_URL_PATTERN
+    )
+    auth_github_token_url: str = Field(default="https://github.com/login/oauth/access_token", pattern=HTTPS_URL_PATTERN)
+    auth_ui_url: str = Field(default="http://localhost:5173", pattern=HTTP_URL_PATTERN)
+    auth_callback_url: str = Field(default="http://localhost:5173/api/auth/callback", pattern=HTTP_URL_PATTERN)
+    auth_allowed_origins: TextList = ("http://localhost:5173",)
+    auth_cookie_secure: bool = True
+    auth_session_idle_s: int = Field(default=86_400, ge=60)
+    auth_session_absolute_s: int = Field(default=604_800, ge=60)
+    auth_session_touch_s: int = Field(default=300, ge=1)
+    auth_login_state_ttl_s: int = Field(default=600, ge=30, le=3600)
+    auth_allowed_github_logins: TextList = ()
+    auth_admin_github_logins: TextList = ()
+    cors_allowed_origins: TextList = ()
     map_api_max_budget: int = Field(default=16000, ge=0)
     sandbox_docker_bin: str = Field(default="docker", min_length=1)
     sandbox_image: str = Field(default="bugproof-sandbox:2", pattern=IMAGE_REF_PATTERN)
@@ -310,7 +350,6 @@ class Settings(BaseSettings):
     publish_enabled: bool = False
     publish_allowed_repos: tuple[str, ...] = ()
     publish_github_token: SecretStr | None = None
-    publish_approval_token: SecretStr | None = None
     publish_write_interval_s: float = Field(default=1.0, ge=0)
     publish_job_timeout_s: float = Field(default=300.0, gt=0)
     publish_max_files: int = Field(default=20, ge=1, le=100)
@@ -469,24 +508,79 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def check_publish(self) -> "Settings":
-        """Reject publish settings that would leave the approve endpoint open or the allowlist ambiguous.
+        """Reject a publish allowlist entry that is not ``owner/name``.
 
         Returns:
             The unchanged settings.
 
         Raises:
-            ValueError: When publishing is enabled without an approval token, the token is shorter than
-                ``MIN_APPROVAL_TOKEN_CHARS``, or an allowlist entry is not ``owner/name``. Token values are never
-                put in a message.
+            ValueError: When an allowlist entry is not ``owner/name``.
         """
         if any(REPO_FULL_NAME_PATTERN.fullmatch(name) is None or ".." in name for name in self.publish_allowed_repos):
             raise ValueError("publish_allowed_repos must list repositories as owner/name")
-        token = self.publish_approval_token
-        if token is not None and len(token.get_secret_value()) < MIN_APPROVAL_TOKEN_CHARS:
-            raise ValueError(f"publish_approval_token must be at least {MIN_APPROVAL_TOKEN_CHARS} characters")
-        if self.publish_enabled and token is None:
-            raise ValueError("publish_approval_token is required when publish_enabled is true")
         return self
+
+    @model_validator(mode="after")
+    def check_auth(self) -> "Settings":
+        """Reject login settings that would break the OAuth flow or the cookie and origin rules.
+
+        The client ID and secret come as a pair. The UI and the OAuth callback must live on an allowed origin,
+        because the session cookie is only sent back to that origin and state-changing requests are only accepted
+        from it. A session's idle limit cannot be longer than its absolute limit. Values are never put in a message.
+
+        Returns:
+            The unchanged settings.
+
+        Raises:
+            ValueError: When one of these rules is broken, or a login or origin has an unexpected shape.
+        """
+        if (self.auth_github_client_id is None) != (self.auth_github_client_secret is None):
+            raise ValueError("auth_github_client_id and auth_github_client_secret must be set together")
+        for field in ("auth_allowed_github_logins", "auth_admin_github_logins"):
+            if any(GITHUB_LOGIN_PATTERN.fullmatch(login) is None for login in getattr(self, field)):
+                raise ValueError(f"{field} must list GitHub logins")
+        for field in ("auth_allowed_origins", "cors_allowed_origins"):
+            if any(ORIGIN_PATTERN.fullmatch(origin) is None for origin in getattr(self, field)):
+                raise ValueError(f"{field} must list origins such as https://bugproof.example (no path)")
+        for field in ("auth_ui_url", "auth_callback_url"):
+            if url_origin(getattr(self, field)) not in self.auth_allowed_origins:
+                raise ValueError(f"the origin of {field} must be one of auth_allowed_origins")
+        if self.auth_session_idle_s > self.auth_session_absolute_s:
+            raise ValueError("auth_session_idle_s must not be larger than auth_session_absolute_s")
+        return self
+
+    @field_validator(
+        "auth_allowed_origins",
+        "auth_allowed_github_logins",
+        "auth_admin_github_logins",
+        "cors_allowed_origins",
+        mode="before",
+    )
+    @classmethod
+    def split_list(cls, value: Any) -> Any:
+        """Accept a list as a JSON array or as comma-separated text, for example ``alice,bob``.
+
+        Args:
+            value: Raw value from the environment or constructor.
+
+        Returns:
+            A tuple of trimmed, non-empty entries when the value is text, otherwise the value unchanged.
+
+        Raises:
+            ValueError: When text that starts with ``[`` is not a JSON array of strings.
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                items = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError("expected a JSON array of strings or comma-separated text") from exc
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise ValueError("expected a JSON array of strings or comma-separated text")
+            return tuple(item.strip() for item in items if item.strip())
+        return tuple(part.strip() for part in text.split(",") if part.strip())
 
     @field_validator("log_level", mode="before")
     @classmethod
